@@ -757,3 +757,73 @@ fn check_pool_stats(pool: &SqlitePool) -> CheckResult {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    /// 起一个假 embed 服务：accept 后既不读请求也不回包（连接挂起），
+    /// 持有所有已接受连接直到进程结束（detached 线程，测试不 join）。
+    fn spawn_hanging_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().take(64) {
+                match stream {
+                    Ok(s) => held.push(s),
+                    Err(_) => break,
+                }
+            }
+            std::thread::sleep(Duration::from_secs(30));
+            drop(held);
+        });
+        format!("http://{}", addr)
+    }
+
+    /// 缺陷回归：embed 端 accept 后挂起时，探活必须在超时预算内返回，
+    /// 不能被无超时的 connect/read 无限阻塞。
+    #[test]
+    fn check_embedding_endpoint_hanging_server_returns_within_budget() {
+        let base_url = spawn_hanging_server();
+
+        // 全路径：check_embedding_endpoint 硬编码 2000ms 预算
+        let start = Instant::now();
+        let res = check_embedding_endpoint(&format!("{}/embed", base_url));
+        let elapsed = start.elapsed();
+        assert_eq!(res.status, "fail", "挂起的 embed 应判定 fail: {}", res.message);
+        assert!(
+            elapsed < Duration::from_millis(2000 + 1500),
+            "check_embedding_endpoint 应在 2000ms 预算内返回，实际 {:?}",
+            elapsed
+        );
+
+        // 小超时路径：直接驱动 http_get_json_summary，验证建连/读共享同一截止时间
+        let start_small = Instant::now();
+        let err = http_get_json_summary(&format!("{}/health", base_url), 300)
+            .expect_err("挂起服务的小超时请求应返回 Err");
+        let elapsed_small = start_small.elapsed();
+        assert!(
+            elapsed_small < Duration::from_millis(300 + 1000),
+            "300ms 超时应在预算内返回，实际 {:?} (err={})",
+            elapsed_small,
+            err
+        );
+    }
+
+    /// connect_timeout 路径：不可路由地址（TEST-NET-1）必须在超时预算内有界返回。
+    #[test]
+    fn http_get_json_summary_connect_timeout_is_bounded() {
+        let start = Instant::now();
+        let res = http_get_json_summary("http://192.0.2.1:81/health", 300);
+        let elapsed = start.elapsed();
+        assert!(res.is_err(), "不可路由地址应返回 Err，实际: {:?}", res);
+        assert!(
+            elapsed < Duration::from_millis(300 + 2000),
+            "connect_timeout 应在预算内有界返回，实际 {:?}",
+            elapsed
+        );
+    }
+}
