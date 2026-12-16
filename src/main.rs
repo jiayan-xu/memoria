@@ -301,8 +301,15 @@ fn main() {
     // ── P0: 启动健康检查 ──
     println!("[Memoria] Running startup health check...");
     let emb_url = std::env::var("MEMORIA_EMBEDDING_URL").unwrap_or_default();
-    let report =
-        health::run_health_check(&pool, &auth_pool, &hnsw, &db_path, hnsw_status, &emb_url);
+    // 启动路径用 quick_check（全量 integrity_check 由每日备份负责）
+    let report = health::run_startup_health_check(
+        &pool,
+        &auth_pool,
+        &hnsw,
+        &db_path,
+        hnsw_status,
+        &emb_url,
+    );
     let checks_detail: String = report
         .hard_checks
         .iter()

@@ -278,7 +278,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
     }))
 }
 
-/// 健康检查（完整版 — P0: 启动自检）
+/// 健康检查（完整版 — admin 显式全量入口：保持 PRAGMA integrity_check 语义）
 async fn health_check_full(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3544,6 +3544,7 @@ fn dispatch(
             if _auth.role != "admin" && !auth::ct_eq(ak, &state.admin_key) {
                 return r#"{"status":"error","message":"admin key required"}"#.to_string();
             }
+            // 显式体检工具入口：保持 run_health_check 的全量 integrity_check 语义
             let report = memoria_core::health::run_health_check(
                 &state.pool,
                 &state.auth_pool,

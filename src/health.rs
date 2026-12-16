@@ -4,7 +4,7 @@
 //! 软失败 → 降级运行 + 告警日志，功能受损但核心可用
 //!
 //! 检查项：
-//!   硬失败: SQLite 可读写、Schema 完整性 (integrity_check)、Schema 版本、配置完整性
+//!   硬失败: SQLite 可读写、Schema 完整性 (启动路径 quick_check；显式全量入口 integrity_check)、Schema 版本、配置完整性
 //!   软失败: HNSW 索引加载状态、磁盘空间、审计库可写、Embedding 端点可达
 
 use crate::storage::SqlitePool;
@@ -35,7 +35,35 @@ const EXPECTED_SCHEMA_VERSION: u32 = 2;
 /// 最小磁盘空间 (500MB)
 const MIN_DISK_SPACE_MB: u64 = 500;
 
-/// 执行完整健康检查。`embedding_url` 为空表示未配置语义后端（软警告，不致 fail）。
+/// 完整性检查模式：启动路径用 Quick（`PRAGMA quick_check`），显式全量入口用 Full
+///（`PRAGMA integrity_check`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntegrityCheckMode {
+    /// 启动路径：只做快速结构检查（不交叉校验索引内容与表数据）。
+    Quick,
+    /// 显式全量体检（`/health/full`、`memory_health`）：保持历史全量语义。
+    Full,
+}
+
+impl IntegrityCheckMode {
+    fn pragma(self) -> &'static str {
+        match self {
+            IntegrityCheckMode::Quick => "PRAGMA quick_check",
+            IntegrityCheckMode::Full => "PRAGMA integrity_check",
+        }
+    }
+
+    fn check_name(self) -> &'static str {
+        match self {
+            IntegrityCheckMode::Quick => "quick_check",
+            IntegrityCheckMode::Full => "integrity_check",
+        }
+    }
+}
+
+/// 执行完整健康检查（显式全量入口：`/health/full`、`memory_health` 工具）。
+/// 完整性检查保持全量 `PRAGMA integrity_check`（既有语义不变）；冷启动路径请用
+/// `run_startup_health_check`。`embedding_url` 为空表示未配置语义后端（软警告，不致 fail）。
 pub fn run_health_check(
     pool: &SqlitePool,
     auth_pool: &SqlitePool,
@@ -43,6 +71,54 @@ pub fn run_health_check(
     db_path: &str,
     hnsw_status: &str,
     embedding_url: &str,
+) -> HealthReport {
+    run_health_check_with_mode(
+        pool,
+        auth_pool,
+        hnsw,
+        db_path,
+        hnsw_status,
+        embedding_url,
+        IntegrityCheckMode::Full,
+    )
+}
+
+/// 启动健康检查（standalone `main.rs` 冷启动路径）：完整性检查用 `PRAGMA quick_check`，
+/// 只做快速结构校验；全量 `PRAGMA integrity_check` 由每日自动备份
+/// (`backup.rs::perform_backup` 对备份快照执行，日志 integrity=true) 负责。
+///
+/// 实测依据（2026-12-16 线上冷启动）：全库 integrity_check 耗时 48.7 秒，占 184.6 秒
+/// 冷启动的 26%（startup_health_check=49012ms，integrity_check=pass:48748ms）。
+///
+/// 取舍：quick_check 不交叉校验索引内容与表数据，可能漏掉损坏索引类问题；这是有意
+/// 接受的降级——每日备份的全量 integrity_check 兜底。
+pub fn run_startup_health_check(
+    pool: &SqlitePool,
+    auth_pool: &SqlitePool,
+    hnsw: &HnswIndex,
+    db_path: &str,
+    hnsw_status: &str,
+    embedding_url: &str,
+) -> HealthReport {
+    run_health_check_with_mode(
+        pool,
+        auth_pool,
+        hnsw,
+        db_path,
+        hnsw_status,
+        embedding_url,
+        IntegrityCheckMode::Quick,
+    )
+}
+
+fn run_health_check_with_mode(
+    pool: &SqlitePool,
+    auth_pool: &SqlitePool,
+    hnsw: &HnswIndex,
+    db_path: &str,
+    hnsw_status: &str,
+    embedding_url: &str,
+    integrity_mode: IntegrityCheckMode,
 ) -> HealthReport {
     let timestamp = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let version = env!("MEMORIA_BUILD_VERSION").to_string();
@@ -57,8 +133,9 @@ pub fn run_health_check(
     // 1. SQLite 可读写
     hard_checks.push(check_sqlite_rw(pool));
 
-    // 2. Schema 完整性 (integrity_check)
-    hard_checks.push(check_integrity(pool));
+    // 2. Schema 完整性（启动路径 quick_check；显式全量入口 integrity_check；
+    //    全量检查由每日备份负责，见 run_startup_health_check 说明）
+    hard_checks.push(check_integrity(pool, integrity_mode));
 
     // 3. Schema 版本
     hard_checks.push(check_schema_version(pool));
@@ -424,13 +501,18 @@ fn check_sqlite_rw(pool: &SqlitePool) -> CheckResult {
     }
 }
 
-fn check_integrity(pool: &SqlitePool) -> CheckResult {
+/// Schema 完整性检查。`Quick` 用 `PRAGMA quick_check`（启动路径；全量检查由每日备份
+/// `backup.rs::perform_backup` 对备份快照执行 `PRAGMA integrity_check` 负责，日志
+/// integrity=true）；`Full` 保持全量 `PRAGMA integrity_check`。
+/// 有意取舍：quick_check 不交叉校验索引内容与表数据，可能漏掉损坏索引类问题。
+fn check_integrity(pool: &SqlitePool, mode: IntegrityCheckMode) -> CheckResult {
+    let name = mode.check_name().to_string();
     let start = std::time::Instant::now();
     let conn = match pool.get() {
         Ok(c) => c,
         Err(e) => {
             return CheckResult {
-                name: "integrity_check".to_string(),
+                name,
                 status: "fail".to_string(),
                 message: format!("pool: {}", e),
                 duration_ms: 0,
@@ -438,24 +520,28 @@ fn check_integrity(pool: &SqlitePool) -> CheckResult {
         }
     };
 
-    let result: Result<String, _> = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0));
+    let result: Result<String, _> = conn.query_row(mode.pragma(), [], |r| r.get(0));
     let duration_ms = start.elapsed().as_millis() as u64;
 
     match result {
         Ok(s) if s == "ok" => CheckResult {
-            name: "integrity_check".to_string(),
+            name,
             status: "pass".to_string(),
-            message: "all constraints OK".to_string(),
+            message: if mode == IntegrityCheckMode::Quick {
+                "quick_check ok（启动快速检查；全量检查由每日备份负责）".to_string()
+            } else {
+                "all constraints OK".to_string()
+            },
             duration_ms,
         },
         Ok(s) => CheckResult {
-            name: "integrity_check".to_string(),
+            name,
             status: "fail".to_string(),
             message: format!("corruption detected: {}", s),
             duration_ms,
         },
         Err(e) => CheckResult {
-            name: "integrity_check".to_string(),
+            name,
             status: "fail".to_string(),
             message: format!("query failed: {}", e),
             duration_ms,
@@ -885,5 +971,67 @@ mod tests {
             "connect_timeout 应在预算内有界返回，实际 {:?}",
             elapsed
         );
+    }
+
+    /// 钉住启动路径语义：启动健康检查只跑 PRAGMA quick_check；显式全量入口
+    /// （run_health_check → /health/full、memory_health）保持 PRAGMA integrity_check。
+    /// 有意取舍：quick_check 不交叉校验索引内容与表数据，可能漏掉损坏索引类问题，
+    /// 全量检查由每日自动备份对备份快照负责（backup.rs::perform_backup）。
+    #[test]
+    fn startup_health_check_uses_quick_check() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("health_quick.db");
+        let db_str = db_path.to_string_lossy().to_string();
+        let pool = crate::storage::create_pool(&db_str, 2).expect("pool");
+        crate::storage::init_schema(&pool).expect("schema");
+        crate::storage::init_core_tables(&pool).expect("core tables");
+        let auth_path = dir.path().join("audit.db");
+        let auth_pool =
+            crate::storage::create_pool(&auth_path.to_string_lossy(), 1).expect("auth pool");
+        let hnsw = crate::vector::HnswIndex::new();
+
+        // 启动路径：hard_checks 中应出现 quick_check，且不出现全量 integrity_check
+        let report =
+            run_startup_health_check(&pool, &auth_pool, &hnsw, &db_str, "uninitialized", "");
+        let quick = report
+            .hard_checks
+            .iter()
+            .find(|c| c.name == "quick_check")
+            .unwrap_or_else(|| {
+                panic!(
+                    "启动健康检查应含 quick_check，实际: {:?}",
+                    report
+                        .hard_checks
+                        .iter()
+                        .map(|c| &c.name)
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(quick.status, "pass", "quick_check 失败: {}", quick.message);
+        assert!(
+            report
+                .hard_checks
+                .iter()
+                .all(|c| c.name != "integrity_check"),
+            "启动路径不应跑全量 integrity_check"
+        );
+
+        // 显式全量入口（/health/full、memory_health）仍走 run_health_check 全量语义
+        let full_report =
+            run_health_check(&pool, &auth_pool, &hnsw, &db_str, "uninitialized", "");
+        let full = full_report
+            .hard_checks
+            .iter()
+            .find(|c| c.name == "integrity_check")
+            .expect("全量入口应含 integrity_check");
+        assert_eq!(
+            full.status, "pass",
+            "全量 integrity_check 失败: {}",
+            full.message
+        );
+
+        // SQL 文本直接钉死两种模式
+        assert_eq!(IntegrityCheckMode::Quick.pragma(), "PRAGMA quick_check");
+        assert_eq!(IntegrityCheckMode::Full.pragma(), "PRAGMA integrity_check");
     }
 }
