@@ -229,7 +229,19 @@ pub fn build_app(state: Arc<AppState>) -> Router {
 /// 健康检查（简化版，向后兼容）
 async fn health_check(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     // 公开探针：含嵌入通道摘要（无密钥），供托盘 / PFAiX / agent-core 判断语义是否在线。
-    let emb = memoria_core::health::check_embedding_endpoint(&state.embedding_url);
+    // 探活是阻塞 socket 调用，必须放 spawn_blocking：否则 embed 挂起时占满 tokio worker，
+    // 拖住 memoria 全部 HTTP 能力。JoinError 按降级处理（对外契约仍恒 200）。
+    let emb_url = state.embedding_url.clone();
+    let emb = tokio::task::spawn_blocking(move || {
+        memoria_core::health::check_embedding_endpoint(&emb_url)
+    })
+    .await
+    .unwrap_or_else(|e| memoria_core::health::CheckResult {
+        name: "embedding".to_string(),
+        status: "fail".to_string(),
+        message: format!("嵌入探活任务失败: {}", e),
+        duration_ms: 0,
+    });
     let semantic_ok = emb.status == "pass";
     Json(serde_json::json!({
         "status": if semantic_ok { "ok" } else { "degraded" },
