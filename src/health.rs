@@ -269,8 +269,9 @@ fn check_graph_and_consolidation(pool: &SqlitePool) -> CheckResult {
 
 /// 轻量 HTTP GET（不引入 blocking reqwest），供同步健康检查使用。
 ///
-/// 建连（`connect_timeout`）、写入、读取共用同一截止时间，总耗时不超过 `timeout_ms`；
-/// 读写超时设置失败显式返回错误（不再 `.ok()` 吞掉）。
+/// 建连（`connect_timeout`）、写入、读取共用同一截止时间，除地址解析外的总耗时
+/// 不超过 `timeout_ms`；`to_socket_addrs()` 是阻塞解析，不在该预算内。
+/// 读写超时设置失败显式返回错误（不再 `.ok()` 吞掉）；响应读取上限 64 KiB。
 fn http_get_json_summary(url: &str, timeout_ms: u64) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
@@ -288,10 +289,12 @@ fn http_get_json_summary(url: &str, timeout_ms: u64) -> Result<(u16, String), St
         None => (host_port, 80u16),
     };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    // std 的 socket 超时在 Windows 上以毫秒为粒度：不足 1ms 的亚毫秒预算传给
+    // connect_timeout/set_*_timeout 可能被拒绝或截断，统一提前判超时。
     let remaining = || -> Result<Duration, String> {
         deadline
             .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
+            .filter(|d| *d >= Duration::from_millis(1))
             .ok_or_else(|| format!("请求超时 ({}ms)", timeout_ms))
     };
 
@@ -299,6 +302,8 @@ fn http_get_json_summary(url: &str, timeout_ms: u64) -> Result<(u16, String), St
         .to_socket_addrs()
         .map_err(|e| format!("地址解析失败: {}", e))?
         .collect();
+    // 解析是阻塞调用，可能已耗尽预算；返回后立刻校验，预算不足则不再往下走
+    remaining()?;
     if addrs.is_empty() {
         return Err("地址解析无结果".to_string());
     }
@@ -332,15 +337,18 @@ fn http_get_json_summary(url: &str, timeout_ms: u64) -> Result<(u16, String), St
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("write: {}", e))?;
+    const MAX_RESPONSE_BYTES: usize = 64 * 1024;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    loop {
+    while buf.len() < MAX_RESPONSE_BYTES {
         stream
             .set_read_timeout(Some(remaining()?))
             .map_err(|e| format!("set_read_timeout: {}", e))?;
-        match stream.read(&mut chunk) {
+        let want = (MAX_RESPONSE_BYTES - buf.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(
                     e.kind(),
