@@ -229,7 +229,41 @@ pub fn build_app(state: Arc<AppState>) -> Router {
 /// 健康检查（简化版，向后兼容）
 async fn health_check(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     // 公开探针：含嵌入通道摘要（无密钥），供托盘 / PFAiX / agent-core 判断语义是否在线。
-    let emb = memoria_core::health::check_embedding_endpoint(&state.embedding_url);
+    // 探活是阻塞 socket 调用，必须放 spawn_blocking：否则 embed 挂起时占满 tokio worker，
+    // 拖住 memoria 全部 HTTP 能力。外层再加 2500ms 超时：MCP dispatch 共用同一个有界
+    // 阻塞池（生产默认 8 线程），embed 挂起时 /health 可能排队超过 agent-core 的 3s 探测预算。
+    // 注意：被超时丢弃的阻塞任务无法取消（JoinHandle drop 只是 detach，不会中断线程），
+    // 它自身受 socket 2000ms 超时约束，最多再存活约 2 秒。JoinError/超时均按降级处理，
+    // 对外契约仍恒 200（body status 为 ok 或 degraded）。
+    let emb = if state.embedding_url.trim().is_empty() {
+        // 未配置嵌入地址：不 spawn，直接复用空 URL 的 warn 结果
+        memoria_core::health::check_embedding_endpoint("")
+    } else {
+        let emb_url = state.embedding_url.clone();
+        let start = std::time::Instant::now();
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(2500),
+            tokio::task::spawn_blocking(move || {
+                memoria_core::health::check_embedding_endpoint(&emb_url)
+            }),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(e)) => memoria_core::health::CheckResult {
+                name: "embedding".to_string(),
+                status: "fail".to_string(),
+                message: format!("嵌入探活任务失败: {}", e),
+                duration_ms: start.elapsed().as_millis() as u64,
+            },
+            Err(_) => memoria_core::health::CheckResult {
+                name: "embedding".to_string(),
+                status: "fail".to_string(),
+                message: "嵌入探活排队/执行超时 (2500ms)".to_string(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            },
+        }
+    };
     let semantic_ok = emb.status == "pass";
     Json(serde_json::json!({
         "status": if semantic_ok { "ok" } else { "degraded" },
@@ -244,7 +278,7 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
     }))
 }
 
-/// 健康检查（完整版 — P0: 启动自检）
+/// 健康检查（完整版 — admin 显式全量入口：保持 PRAGMA integrity_check 语义）
 async fn health_check_full(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3510,6 +3544,7 @@ fn dispatch(
             if _auth.role != "admin" && !auth::ct_eq(ak, &state.admin_key) {
                 return r#"{"status":"error","message":"admin key required"}"#.to_string();
             }
+            // 显式体检工具入口：保持 run_health_check 的全量 integrity_check 语义
             let report = memoria_core::health::run_health_check(
                 &state.pool,
                 &state.auth_pool,
@@ -4173,6 +4208,10 @@ mod tests {
     }
 
     fn build_test_state() -> Arc<AppState> {
+        build_test_state_with_embedding_url("")
+    }
+
+    fn build_test_state_with_embedding_url(embedding_url: &str) -> Arc<AppState> {
         // 每个测试用独立的共享内存库名，避免 :memory: 进程级共享导致的配额/数据串扰
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4209,7 +4248,7 @@ mod tests {
             query_cache: Arc::new(memoria_core::vector::QueryCache::new()),
             admin_key: "test-admin-key".to_string(),
             bridge_url: "http://127.0.0.1:9000/mcp".to_string(),
-            embedding_url: String::new(),
+            embedding_url: embedding_url.to_string(),
             consolidation_url: String::new(),
             consolidation_model: "qwen3.8-flash".to_string(),
             consolidation_key: String::new(),
@@ -4221,6 +4260,227 @@ mod tests {
             auth_db_path: "audit.db".to_string(),
             audit_tx,
         })
+    }
+
+    /// 起一个假 embed 服务：accept 后既不读请求也不回包（连接挂起），并在每次
+    /// accept 时递增 `accepted`。线程不 join，测试进程退出即结束。
+    fn spawn_hanging_embed_server(
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().take(64) {
+                match stream {
+                    Ok(s) => {
+                        accepted.fetch_add(1, Ordering::SeqCst);
+                        held.push(s);
+                    }
+                    Err(_) => break,
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(held);
+        });
+        addr
+    }
+
+    /// 确定性假 embed：accept 后立刻丢弃连接（探活收到 EOF/空响应即判失败），
+    /// 不依赖“端口恰好空闲”的竞态。线程不 join，测试进程退出即结束。
+    fn spawn_drop_connection_embed_server() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                match stream {
+                    Ok(s) => drop(s),
+                    Err(_) => break,
+                }
+            }
+        });
+        addr
+    }
+
+    /// 缺陷回归：/health 的同步 embed 探活必须走 spawn_blocking。单 worker 下
+    /// 并发 /health 挂起在假 embed 上时，快速请求不能被拖住，且 /health 自身
+    /// 要在探活预算内返回（仍返回 200，body 状态 degraded）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_health_route_spawn_blocking_fast_request_not_blocked() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let embed_addr = spawn_hanging_embed_server(accepted.clone());
+        let state =
+            build_test_state_with_embedding_url(&format!("http://{}/embed", embed_addr));
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{}", addr);
+
+        // 并发 4 个 /health（每个都会卡在假 embed 上约 2s）
+        let finished = Arc::new(AtomicUsize::new(0));
+        let mut health_tasks = Vec::new();
+        for _ in 0..4 {
+            let c = client.clone();
+            let u = format!("{}/health", base);
+            let finished = finished.clone();
+            health_tasks.push(tokio::spawn(async move {
+                let start = Instant::now();
+                let resp = c.get(&u).send().await;
+                let elapsed = start.elapsed();
+                let out = match resp {
+                    Ok(r) => {
+                        let status = r.status().as_u16();
+                        let body: serde_json::Value = r.json().await.unwrap_or_default();
+                        (status, body, elapsed)
+                    }
+                    Err(e) => (
+                        0u16,
+                        serde_json::json!({ "error": e.to_string() }),
+                        elapsed,
+                    ),
+                };
+                finished.fetch_add(1, Ordering::SeqCst);
+                out
+            }));
+        }
+
+        // 等 4 条探活连接都到达假 embed（计数 4）再发快速请求，避免固定 sleep 假通过
+        let wait_start = Instant::now();
+        while accepted.load(Ordering::SeqCst) < 4 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(10),
+                "等待 4 个 /health 探活到达假 embed 超时（accepted={}）",
+                accepted.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 快速请求（GET / → 307 重定向）不应被 /health 探活拖住
+        let fast_start = Instant::now();
+        let fast_resp = client
+            .get(format!("{}/", base))
+            .send()
+            .await
+            .expect("fast request must complete");
+        let fast_elapsed = fast_start.elapsed();
+        assert_eq!(fast_resp.status().as_u16(), 307, "GET / 应 307 重定向");
+        // 结构信号：快速请求完成时 4 个 /health 任务都还没返回
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            0,
+            "快速请求完成时不应有 /health 任务已返回（结构信号）"
+        );
+        assert!(
+            fast_elapsed < Duration::from_millis(2000),
+            "快速请求被 /health 阻塞：{:?}",
+            fast_elapsed
+        );
+
+        for t in health_tasks {
+            let (status, body, elapsed) = t.await.unwrap();
+            assert_eq!(status, 200, "/health 必须返回 200: {}", body);
+            assert_eq!(
+                body["status"], "degraded",
+                "embed 挂起时 body.status 应为 degraded: {}",
+                body
+            );
+            assert!(
+                elapsed < Duration::from_millis(2500 + 1500),
+                "/health 应在探活预算内返回，实际 {:?}",
+                elapsed
+            );
+        }
+        server.abort();
+    }
+
+    /// 契约钉死：embed 服务不可达（确定性假服务 accept 后立刻断连，探活收到 EOF/空响应
+    /// 判失败）时 /health 仍返回 200 且 body.status == "degraded"
+    /// （agent-core 只比对状态码；非 200 会在 embed 短暂不可达时误杀 memoria）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_health_route_closed_embed_port_returns_200_degraded() {
+        let embed_addr = spawn_drop_connection_embed_server();
+        let state =
+            build_test_state_with_embedding_url(&format!("http://{}/embed", embed_addr));
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{}/health", addr))
+            .send()
+            .await
+            .expect("request /health");
+        let code = resp.status().as_u16();
+        let body: serde_json::Value = resp.json().await.expect("json body");
+        server.abort();
+        assert_eq!(code, 200, "embed 不可达时 /health 必须仍是 200: {}", body);
+        assert_eq!(body["status"], "degraded", "body: {}", body);
+        assert_eq!(body["embed"]["status"], "fail", "body: {}", body);
+    }
+
+    /// 外层 2500ms timeout：阻塞池被打满（模拟 MCP dispatch 占满生产默认 8 线程）时，
+    /// /health 不能无限排队等待，必须在预算内按降级返回（对外仍 200）。
+    /// 修复前行为：无外层 timeout，会等占位任务 3s 结束、探活真正跑完才返回
+    /// （message 为实际探活错误而非“嵌入探活排队/执行超时”）。
+    #[test]
+    fn test_health_timeout_when_blocking_pool_queued() {
+        use std::time::{Duration, Instant};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 占住唯一 blocking 线程 3s（大于外层 2500ms timeout），并确认已开始占用
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_millis(3000));
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("blocking 占位任务应已启动");
+
+            let state = build_test_state_with_embedding_url("http://127.0.0.1:1/embed");
+            let start = Instant::now();
+            let body = health_check(axum::extract::State(state)).await.0;
+            let elapsed = start.elapsed();
+            assert_eq!(body["status"], "degraded", "body: {}", body);
+            assert_eq!(body["embed"]["status"], "fail", "body: {}", body);
+            let msg = body["embed"]["message"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("嵌入探活排队/执行超时"),
+                "应命中外层超时降级（而非等排队完成后返回探活结果），message={:?}, elapsed={:?}",
+                msg,
+                elapsed
+            );
+            assert!(
+                elapsed >= Duration::from_millis(2400) && elapsed < Duration::from_millis(5000),
+                "外层 timeout 应在 2500ms 左右触发，实际 {:?}",
+                elapsed
+            );
+            let duration_ms = body["embed"]["duration_ms"].as_u64().unwrap_or(0);
+            assert!(
+                duration_ms >= 2400,
+                "duration_ms 应为实际耗时（非 0），got {duration_ms}"
+            );
+        });
     }
 
     // ── P3-0: embed_query 解析 + 优雅降级验证 ──
