@@ -513,6 +513,27 @@ fn rebuild_from_table(
         ));
     }
     let label = td.label;
+    // 计时覆盖 pool.get 等待 + SQL 准备 + 读取 + 解码（字段名 read_total_ms 如实反映）；
+    // 改用 tracing::info!（target=memoria.persist）：库 crate 嵌入引擎时不会污染 stdout。
+    let read_start = std::time::Instant::now();
+    let log_timing = |rows: usize,
+                      entries: usize,
+                      read_total_ms: u64,
+                      hnsw_add_ms: u64,
+                      added: usize,
+                      note: &str| {
+        tracing::info!(
+            target: "memoria.persist",
+            "{} rebuild timing: rows={} entries={} read_total_ms={} hnsw_add_ms={} added={}{}",
+            label,
+            rows,
+            entries,
+            read_total_ms,
+            hnsw_add_ms,
+            added,
+            note
+        );
+    };
     // #R65 other/low：pool.get 失败也走 warn_throttled（rebuild 路径用 label 作
     // 槽前缀——与写路径 fn_name 语义一致）。
     let conn = match pool.get() {
@@ -520,17 +541,26 @@ fn rebuild_from_table(
         Err(e) => {
             let msg = format!("{label}: pool: {e}");
             warn_throttled(label, "pool", &msg);
+            log_timing(0, 0, read_start.elapsed().as_millis() as u64, 0, 0, " error=pool");
             return Err(msg);
         }
     };
-    let mut stmt = conn
-        .prepare(td.select_sql)
-        .map_err(|e| format!("prepare {}: {}", label, e))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .map_err(|e| format!("query {}: {}", label, e))?;
+    let mut stmt = match conn.prepare(td.select_sql) {
+        Ok(s) => s,
+        Err(e) => {
+            log_timing(0, 0, read_start.elapsed().as_millis() as u64, 0, 0, " error=prepare");
+            return Err(format!("prepare {}: {}", label, e));
+        }
+    };
+    let rows = match stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    }) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log_timing(0, 0, read_start.elapsed().as_millis() as u64, 0, 0, " error=query");
+            return Err(format!("query {}: {}", label, e));
+        }
+    };
 
     let mut entries: Vec<VectorEntry> = Vec::new();
     // #R47 maintainability/low：skip 分因计数——degenerate（零/NaN）、dim 不符、blob
@@ -626,6 +656,7 @@ fn rebuild_from_table(
             }
         }
     }
+    let read_total_ms = read_start.elapsed().as_millis() as u64;
     let skipped = skipped_degenerate + skipped_dim + skipped_blob;
     if skipped > 0 {
         // #R47 maintainability/low：摘要按原因分解——运维一眼判断维度漂移 vs 整体
@@ -670,6 +701,7 @@ fn rebuild_from_table(
             } else {
                 ""
             };
+            log_timing(rows_seen, 0, read_total_ms, 0, 0, " error=all_skipped");
             return Err(format!("{label}: {cause}{detail}"));
         }
         // #R68 other/low：统一 [persist] WARN 前缀（skip 健康信号是 let-_ 调用方
@@ -677,8 +709,26 @@ fn rebuild_from_table(
         eprintln!("[persist] WARN: {label}: {cause}; returning 0 (historical behavior)");
     }
     if entries.is_empty() {
+        log_timing(rows_seen, 0, read_total_ms, 0, 0, "");
         return Ok((0, read_errors, skipped));
     }
-    let added = hnsw.add(&entries)?;
+    let add_start = std::time::Instant::now();
+    let add_result = hnsw.add(&entries);
+    let hnsw_add_ms = add_start.elapsed().as_millis() as u64;
+    let added = match add_result {
+        Ok(n) => n,
+        Err(e) => {
+            log_timing(
+                rows_seen,
+                entries.len(),
+                read_total_ms,
+                hnsw_add_ms,
+                0,
+                " error=hnsw_add",
+            );
+            return Err(e);
+        }
+    };
+    log_timing(rows_seen, entries.len(), read_total_ms, hnsw_add_ms, added, "");
     Ok((added, read_errors, skipped))
 }
