@@ -4,7 +4,7 @@
 //!   MEMORIA_BENCH_DB=<只读数据库路径> \
 //!     cargo test --test hnsw_parallel_bench -- --ignored --nocapture
 //!
-//! 从 `memory_vectors` 只读读取全部向量（`file:...?mode=ro` URI），对比：
+//! 从 `memory_vectors` 只读读取全部向量（`SQLITE_OPEN_READ_ONLY` 连接，不写库），对比：
 //!   (a) 现有 `HnswIndex::add` 同构的逐条 `insert_slice` 顺序建图；
 //!   (b) 补丁版 hnsw_rs 的 `parallel_insert`（rayon `par_iter`）并行建图。
 //! 输出四组指标：墙钟时间、top-10 近邻重合率、顺序两次建图确定性 (sanity)、
@@ -66,16 +66,22 @@ fn top_k_neighbours(
         .collect()
 }
 
-/// 每查询 top-K 重合数 / K 的平均值。
-fn top_k_overlap_rate(a: &[Vec<usize>], b: &[Vec<usize>], k: usize) -> (f64, usize) {
+/// 每查询 top-K 重合数 / 各查询实际返回条数之和。
+fn top_k_overlap_rate(a: &[Vec<usize>], b: &[Vec<usize>]) -> (f64, usize) {
     let mut identical_hits = 0usize;
+    let mut returned = 0usize;
     for (x, y) in a.iter().zip(b.iter()) {
         let y_set: HashSet<usize> = y.iter().copied().collect();
         identical_hits += x.iter().filter(|id| y_set.contains(id)).count();
+        returned += x.len();
     }
     let queries = a.len().min(b.len());
-    let denom = (queries * k).max(1);
-    (identical_hits as f64 / denom as f64, queries)
+    let rate = if returned == 0 {
+        0.0
+    } else {
+        identical_hits as f64 / returned as f64
+    };
+    (rate, queries)
 }
 
 /// 逐查询 top-K 列表（含顺序）完全一致的查询数 / 差异查询数。
@@ -93,7 +99,7 @@ fn list_identity(a: &[Vec<usize>], b: &[Vec<usize>]) -> (bool, usize, usize) {
 #[ignore = "评估基准：需显式设置 MEMORIA_BENCH_DB 并用 --ignored 运行；约 5-8 分钟 CPU 负载"]
 fn bench_parallel_insert_vs_sequential() {
     let db_path = match std::env::var("MEMORIA_BENCH_DB") {
-        Ok(p) if !p.trim().is_empty() => p,
+        Ok(p) if !p.trim().is_empty() => p.trim().to_string(),
         _ => {
             eprintln!(
                 "[bench] MEMORIA_BENCH_DB 未设置，跳过并行建图基准（只读评估，默认不运行）"
@@ -101,20 +107,17 @@ fn bench_parallel_insert_vs_sequential() {
             return;
         }
     };
+    let db_name = std::path::Path::new(&db_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("<db>");
 
-    // 只读打开：file:...?mode=ro URI，绝不写库
-    let uri_path = db_path.trim().replace('\\', "/");
-    let uri = format!(
-        "file:{}?mode=ro",
-        uri_path.replace('?', "%3f").replace('#', "%23")
-    );
+    // 只读打开原始路径（SQLITE_OPEN_READ_ONLY），绝不写库
     let conn = rusqlite::Connection::open_with_flags(
-        &uri,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-            | rusqlite::OpenFlags::SQLITE_OPEN_URI
-            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .expect("以只读 URI 打开数据库失败");
+    .expect("以只读方式打开数据库失败");
 
     // 顺序与生产 rebuild_from_table 一致：SELECT id, vector FROM memory_vectors ORDER BY id
     let mut stmt = conn
@@ -152,15 +155,19 @@ fn bench_parallel_insert_vs_sequential() {
     if n == 0 {
         panic!("memory_vectors 为空，无法评估");
     }
-    let sample_len = SAMPLE_TARGET.min(n);
-    let step = (n / sample_len).max(1);
-    let sample: Vec<usize> = (0..n).step_by(step).take(sample_len).collect();
+    // 均匀覆盖全量 id 区间（按余数分布），保证 n>=SAMPLE_TARGET 时恰好采 SAMPLE_TARGET 条，
+    // 避免 500 < n < 1000 时只采前 500 个 id
+    let sample: Vec<usize> = if n >= SAMPLE_TARGET {
+        (0..SAMPLE_TARGET).map(|i| i * n / SAMPLE_TARGET).collect()
+    } else {
+        (0..n).collect()
+    };
 
     println!(
         "[bench] loaded={} vectors skipped={} db={} available_parallelism={:?} rayon_num_threads_env={:?}",
         n,
         skipped,
-        uri_path,
+        db_name,
         std::thread::available_parallelism().map(|p| p.get()).unwrap_or(0),
         std::env::var("RAYON_NUM_THREADS").ok(),
     );
@@ -225,8 +232,8 @@ fn bench_parallel_insert_vs_sequential() {
     );
 
     // top-10 近邻重合率：(b) 相对 (a)
-    let (overlap_1, queries) = top_k_overlap_rate(&q_seq1, &q_par1, TOP_K);
-    let (overlap_2, _) = top_k_overlap_rate(&q_seq2, &q_par2, TOP_K);
+    let (overlap_1, queries) = top_k_overlap_rate(&q_seq1, &q_par1);
+    let (overlap_2, _) = top_k_overlap_rate(&q_seq2, &q_par2);
     println!(
         "[bench] top-{} neighbour overlap seq#1 vs par#1: {:.2}% ({} queries)",
         TOP_K,
