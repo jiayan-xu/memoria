@@ -268,10 +268,13 @@ fn check_graph_and_consolidation(pool: &SqlitePool) -> CheckResult {
 }
 
 /// 轻量 HTTP GET（不引入 blocking reqwest），供同步健康检查使用。
+///
+/// 建连（`connect_timeout`）、写入、读取共用同一截止时间，总耗时不超过 `timeout_ms`；
+/// 读写超时设置失败显式返回错误（不再 `.ok()` 吞掉）。
 fn http_get_json_summary(url: &str, timeout_ms: u64) -> Result<(u16, String), String> {
     use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::{Duration, Instant};
 
     let url = url
         .strip_prefix("http://")
@@ -284,22 +287,71 @@ fn http_get_json_summary(url: &str, timeout_ms: u64) -> Result<(u16, String), St
         Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "端口无效".to_string())?),
         None => (host_port, 80u16),
     };
-    let mut stream = TcpStream::connect((host, port)).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(timeout_ms)))
-        .ok();
-    stream
-        .set_write_timeout(Some(Duration::from_millis(timeout_ms)))
-        .ok();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let remaining = || -> Result<Duration, String> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("请求超时 ({}ms)", timeout_ms))
+    };
+
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("地址解析失败: {}", e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("地址解析无结果".to_string());
+    }
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, remaining()?) {
+            Ok(s) => {
+                connected = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = match connected {
+        Some(s) => s,
+        None => {
+            return Err(match last_err {
+                Some(e) => format!("connect: {}", e),
+                None => "connect failed".to_string(),
+            });
+        }
+    };
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         path, host_port
     );
     stream
+        .set_write_timeout(Some(remaining()?))
+        .map_err(|e| format!("set_write_timeout: {}", e))?;
+    stream
         .write_all(req.as_bytes())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("write: {}", e))?;
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let mut chunk = [0u8; 4096];
+    loop {
+        stream
+            .set_read_timeout(Some(remaining()?))
+            .map_err(|e| format!("set_read_timeout: {}", e))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(format!("read timeout ({}ms)", timeout_ms));
+            }
+            Err(e) => return Err(format!("read: {}", e)),
+        }
+    }
     let text = String::from_utf8_lossy(&buf);
     let status_line = text.lines().next().unwrap_or("");
     let code = status_line
