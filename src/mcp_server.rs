@@ -4173,6 +4173,10 @@ mod tests {
     }
 
     fn build_test_state() -> Arc<AppState> {
+        build_test_state_with_embedding_url("")
+    }
+
+    fn build_test_state_with_embedding_url(embedding_url: &str) -> Arc<AppState> {
         // 每个测试用独立的共享内存库名，避免 :memory: 进程级共享导致的配额/数据串扰
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4209,7 +4213,7 @@ mod tests {
             query_cache: Arc::new(memoria_core::vector::QueryCache::new()),
             admin_key: "test-admin-key".to_string(),
             bridge_url: "http://127.0.0.1:9000/mcp".to_string(),
-            embedding_url: String::new(),
+            embedding_url: embedding_url.to_string(),
             consolidation_url: String::new(),
             consolidation_model: "qwen3.8-flash".to_string(),
             consolidation_key: String::new(),
@@ -4221,6 +4225,134 @@ mod tests {
             auth_db_path: "audit.db".to_string(),
             audit_tx,
         })
+    }
+
+    /// 起一个假 embed 服务：accept 后既不读请求也不回包（连接挂起）。
+    fn spawn_hanging_embed_server() -> std::net::SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().take(64) {
+                match stream {
+                    Ok(s) => held.push(s),
+                    Err(_) => break,
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            drop(held);
+        });
+        addr
+    }
+
+    /// 缺陷回归：/health 的同步 embed 探活必须走 spawn_blocking。单 worker 下
+    /// 并发 /health 挂起在假 embed 上时，快速请求不能被拖住，且 /health 自身
+    /// 要在探活预算内返回（仍返回 200，body 状态 degraded）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_health_route_spawn_blocking_fast_request_not_blocked() {
+        use std::time::{Duration, Instant};
+        let embed_addr = spawn_hanging_embed_server();
+        let state =
+            build_test_state_with_embedding_url(&format!("http://{}/embed", embed_addr));
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let base = format!("http://{}", addr);
+
+        // 并发 4 个 /health（每个都会卡在假 embed 上约 2s）
+        let mut health_tasks = Vec::new();
+        for _ in 0..4 {
+            let c = client.clone();
+            let u = format!("{}/health", base);
+            health_tasks.push(tokio::spawn(async move {
+                let start = Instant::now();
+                let resp = c.get(&u).send().await;
+                let elapsed = start.elapsed();
+                match resp {
+                    Ok(r) => {
+                        let status = r.status().as_u16();
+                        let body: serde_json::Value = r.json().await.unwrap_or_default();
+                        (status, body, elapsed)
+                    }
+                    Err(e) => (
+                        0u16,
+                        serde_json::json!({ "error": e.to_string() }),
+                        elapsed,
+                    ),
+                }
+            }));
+        }
+        // 让 /health 请求真正进入 handler 并挂起在 embed 探活上
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // 快速请求（GET / → 307 重定向）不应被 /health 探活拖住
+        let fast_start = Instant::now();
+        let fast_resp = client
+            .get(format!("{}/", base))
+            .send()
+            .await
+            .expect("fast request must complete");
+        let fast_elapsed = fast_start.elapsed();
+        assert_eq!(fast_resp.status().as_u16(), 307, "GET / 应 307 重定向");
+        assert!(
+            fast_elapsed < Duration::from_millis(800),
+            "快速请求被 /health 阻塞：{:?}",
+            fast_elapsed
+        );
+
+        for t in health_tasks {
+            let (status, body, elapsed) = t.await.unwrap();
+            assert_eq!(status, 200, "/health 必须返回 200: {}", body);
+            assert_eq!(
+                body["status"], "degraded",
+                "embed 挂起时 body.status 应为 degraded: {}",
+                body
+            );
+            assert!(
+                elapsed < Duration::from_millis(2000 + 1500),
+                "/health 应在探活预算内返回，实际 {:?}",
+                elapsed
+            );
+        }
+        server.abort();
+    }
+
+    /// 契约钉死：embed 端口关闭时 /health 仍返回 200 且 body.status == "degraded"
+    /// （agent-core 只比对状态码；非 200 会在 embed 短暂不可达时误杀 memoria）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_health_route_closed_embed_port_returns_200_degraded() {
+        let closed_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let state =
+            build_test_state_with_embedding_url(&format!("http://{}/embed", closed_addr));
+        let app = build_app(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{}/health", addr))
+            .send()
+            .await
+            .expect("request /health");
+        let code = resp.status().as_u16();
+        let body: serde_json::Value = resp.json().await.expect("json body");
+        server.abort();
+        assert_eq!(code, 200, "embed 不可达时 /health 必须仍是 200: {}", body);
+        assert_eq!(body["status"], "degraded", "body: {}", body);
+        assert_eq!(body["embed"]["status"], "fail", "body: {}", body);
     }
 
     // ── P3-0: embed_query 解析 + 优雅降级验证 ──
