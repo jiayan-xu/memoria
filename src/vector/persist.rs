@@ -513,6 +513,7 @@ fn rebuild_from_table(
         ));
     }
     let label = td.label;
+    let read_start = std::time::Instant::now();
     // #R65 other/low：pool.get 失败也走 warn_throttled（rebuild 路径用 label 作
     // 槽前缀——与写路径 fn_name 语义一致）。
     let conn = match pool.get() {
@@ -626,6 +627,7 @@ fn rebuild_from_table(
             }
         }
     }
+    let read_decode_ms = read_start.elapsed().as_millis() as u64;
     let skipped = skipped_degenerate + skipped_dim + skipped_blob;
     if skipped > 0 {
         // #R47 maintainability/low：摘要按原因分解——运维一眼判断维度漂移 vs 整体
@@ -677,8 +679,17 @@ fn rebuild_from_table(
         eprintln!("[persist] WARN: {label}: {cause}; returning 0 (historical behavior)");
     }
     if entries.is_empty() {
+        println!(
+            "[persist] {label} rebuild timing: rows={rows_seen} entries=0 read_decode_ms={read_decode_ms} hnsw_add_ms=0 added=0"
+        );
         return Ok((0, read_errors, skipped));
     }
+    let add_start = std::time::Instant::now();
     let added = hnsw.add(&entries)?;
+    let hnsw_add_ms = add_start.elapsed().as_millis() as u64;
+    println!(
+        "[persist] {label} rebuild timing: rows={rows_seen} entries={} read_decode_ms={read_decode_ms} hnsw_add_ms={hnsw_add_ms} added={added}",
+        entries.len()
+    );
     Ok((added, read_errors, skipped))
 }

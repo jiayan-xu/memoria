@@ -66,6 +66,8 @@ fn build_runtime() -> tokio::runtime::Runtime {
 fn main() {
     // 联调：tracing 底板（与 agent-core 对齐：AGENT_CORE_LOG > RUST_LOG > 默认 info）
     init_tracing();
+    // 启动分阶段计时起点（stdout 为 LineWriter，每行即时落 svc_mem_<日期>.log）
+    let boot_start = std::time::Instant::now();
 
     // Phase A (OpenClaw 吸收): `memoria-server backup <create|verify|restore>` 子命令。
     // 必须在获取单写者锁之前分发，避免与运行实例双写同一数据库。
@@ -109,6 +111,26 @@ fn main() {
         }
     };
     runtime.block_on(async move {
+    // 启动分阶段计时：每阶段一行（阶段耗时 + 累计耗时）；健康检查同行附每项摘要。
+    let mut boot_mark = boot_start;
+    let mut boot_stage = |name: &str, detail: &str| {
+        let now = std::time::Instant::now();
+        let stage_ms = now.duration_since(boot_mark).as_millis();
+        let total_ms = now.duration_since(boot_start).as_millis();
+        boot_mark = now;
+        if detail.is_empty() {
+            println!(
+                "[Memoria] Boot: {} = {}ms (total {}ms)",
+                name, stage_ms, total_ms
+            );
+        } else {
+            println!(
+                "[Memoria] Boot: {} = {}ms (total {}ms) {}",
+                name, stage_ms, total_ms, detail
+            );
+        }
+    };
+    boot_stage("single_writer_lock", "");
     // ── 诊断入口（默认关闭）──
     // 仅当以 `--features diag` 且 `RUSTFLAGS="--cfg tokio_unstable"` 编译时启用，
     // 通过 tokio-console 客户端（默认连 :6669）暴露任务级栈，定位 busy-loop。
@@ -177,6 +199,7 @@ fn main() {
     storage::migrate_memory_relation_types(&pool).expect("migration: relation types");
     // P2-2: 配额计数表（滥用防护，按 ns 限额）
     memoria_core::quota::init_quota_table(&pool).expect("init quota table");
+    boot_stage("schema_migrations", "");
 
     println!("[Memoria] Auth DB: {}", auth_db_path);
     let auth_pool = storage::create_pool(&auth_db_path, 16).expect("auth pool");
@@ -219,6 +242,7 @@ fn main() {
             let _ = writeln!(std::io::stderr(), "[Memoria] Default agent registration failed: {}", e);
         }
     }
+    boot_stage("auth_db_init", "");
 
     let vec_path = std::path::Path::new(&db_path)
         .parent().unwrap_or_else(|| std::path::Path::new("."))
@@ -249,6 +273,7 @@ fn main() {
         eprintln!("[Memoria] WARN: HNSW rebuild from memory_vectors: {}", e);
     }
     println!("[Memoria] HNSW vectors: {}", hnsw.len());
+    boot_stage("content_hnsw_rebuild", "");
 
     // V1（2026-08-12）：HyPE 假设问句索引（独立实例，memory_hype_vectors 为权威源）。
     // 与 lib.rs 的 MemoriaEngine 路径共用 build_hype_hnsw_or_default 收口
@@ -258,12 +283,24 @@ fn main() {
     let (hype_hnsw, hype_count) =
         memoria_core::vector::persist::build_hype_hnsw_or_default(&pool, ef_search);
     println!("[Memoria] HYPE HNSW vectors: {}", hype_count);
+    boot_stage("hype_hnsw_rebuild", "");
 
     // ── P0: 启动健康检查 ──
     println!("[Memoria] Running startup health check...");
     let emb_url = std::env::var("MEMORIA_EMBEDDING_URL").unwrap_or_default();
     let report =
         health::run_health_check(&pool, &auth_pool, &hnsw, &db_path, hnsw_status, &emb_url);
+    let checks_detail: String = report
+        .hard_checks
+        .iter()
+        .chain(report.soft_checks.iter())
+        .map(|c| format!("{}={}:{}ms", c.name, c.status, c.duration_ms))
+        .collect::<Vec<_>>()
+        .join(" ");
+    boot_stage(
+        "startup_health_check",
+        &format!("checks: {}", checks_detail),
+    );
     match report.overall.as_str() {
         "pass" => println!("[Memoria] Health check: PASS (all checks OK)"),
         "degraded" => {
@@ -463,6 +500,11 @@ fn main() {
 
     let addr = format!("{}:{}", host, port);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    boot_stage("bind_listen", "");
+    println!(
+        "[Memoria] Boot: total startup = {}ms",
+        boot_start.elapsed().as_millis()
+    );
     println!("[Memoria] Ready on {}", addr);
     axum::serve(listener, app).await.unwrap();
     }); // block_on
