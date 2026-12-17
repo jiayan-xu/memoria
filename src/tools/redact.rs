@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn phone_redacted() {
-        let (_, changed) = redact_sensitive("联系 13812345678 确认");
+        let (_, changed) = redact_sensitive("联系 13800000000 确认");
         assert!(changed);
     }
 
