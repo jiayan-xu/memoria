@@ -25,7 +25,7 @@
   python recall_guard.py --sample-n 40  # 抽样条数
   python recall_guard.py --json-out x.json  # 另存明细
 
-退出码：0=达标 / 1=召回劣化(低于阈值) / 2=运行错误(无法连接 memoria / 库无数据)
+退出码：0=达标 / 1=召回劣化(低于阈值) / 2=运行错误或 MONITOR_ERROR(监测链路故障，非召回劣化)
 依赖：urllib、sqlite3、re（标准库，无需 numpy）。
 """
 import sqlite3, json, urllib.request, os, re, time, argparse, sys
@@ -86,6 +86,25 @@ CONTENT_KW_BASELINE = 0.68
 CONTENT_KW_WARN     = 0.60
 
 
+class GuardRpcError(Exception):
+    """JSON-RPC 错误响应（HTTP 200 但业务失败，如 -32001 鉴权被拒）。
+
+    HTTP 层异常由 urlopen 自己抛；这里把 JSON 里的 error 对象也当失败上抛，
+    否则会被解析成空结果、把整轮守护调用误记成「没找到」。
+    """
+    def __init__(self, code, message):
+        super().__init__(f"JSON-RPC error {code}: {message}")
+        self.code = code
+        self.message = message
+
+
+class GuardAuthError(Exception):
+    """所有候选密钥文件都无法通过鉴权探测。"""
+    def __init__(self, message):
+        super().__init__(message)
+        self.message = message
+
+
 def load_env(p):
     d = {}
     try:
@@ -98,6 +117,74 @@ def load_env(p):
     except FileNotFoundError:
         pass
     return d
+
+
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def env_candidates():
+    """按优先级返回密钥文件候选：MEMORIA_ENV_PATH → 权威 agent-core.env → memoria.env。
+
+    MEMORIA_ENV_PATH 只在设了且文件存在时入列；后两个是 2026-08-20 后的唯一
+    规范来源。按 _path_key 去重，避免同一文件被重复探测。
+    """
+    cands = []
+    envp = os.environ.get("MEMORIA_ENV_PATH")
+    if envp and os.path.exists(envp):
+        cands.append(envp)
+    home = os.path.expanduser("~")
+    cands.append(os.path.join(home, ".svc-secrets", "agent-core.env"))
+    cands.append(os.path.join(home, ".svc-secrets", "memoria.env"))
+    out, seen = [], set()
+    for p in cands:
+        key = _path_key(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def _probe_admin_key(admin_key):
+    """廉价只读鉴权探测：get_allowed_ns 无副作用，被拒时返回 JSON-RPC error 对象。"""
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "get_allowed_ns", "arguments": {}}}
+    req = urllib.request.Request(MCP_URL, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json",
+                                          "X-Agent-Id": "admin",
+                                          "X-Agent-Key": admin_key}, method="POST")
+    d = json.loads(urllib.request.urlopen(req, timeout=30).read())
+    err = d.get("error") if isinstance(d, dict) else None
+    return err if isinstance(err, dict) else None
+
+
+def resolve_admin_key():
+    """挑一个能通过鉴权探测的 admin key，返回 (key, 文件路径, 警告列表)。
+
+    外部自动化可能用 MEMORIA_ENV_PATH 指向密钥轮换前的旧 .env，盲信首选会让
+    整轮守护全部被拒；这里先探测、失败则回退到权威文件。警告只写路径与错误码，
+    绝不写密钥值。
+    """
+    warnings = []
+    cands = env_candidates()
+    for path in cands:
+        key = load_env(path).get("MEMORIA_ADMIN_KEY", "")
+        if not key:
+            warnings.append(f"候选 {path} 缺少 MEMORIA_ADMIN_KEY，跳过")
+            continue
+        try:
+            err = _probe_admin_key(key)
+        except Exception as e:
+            warnings.append(f"候选 {path} 鉴权探测失败：{e}")
+            continue
+        if err is not None:
+            warnings.append(f"候选 {path} 密钥被拒（JSON-RPC {err.get('code')}："
+                            f"{err.get('message', '')}）")
+            continue
+        return key, path, warnings
+    raise GuardAuthError(
+        "没有可用的 MEMORIA_ADMIN_KEY（候选：" + "、".join(cands) + "）")
 
 
 def append_trend(path, line):
@@ -171,6 +258,9 @@ def recall_topk(query, admin_key, k=K):
                                           "X-Agent-Id": "admin",
                                           "X-Agent-Key": admin_key}, method="POST")
     d = json.loads(urllib.request.urlopen(req, timeout=90).read())
+    err = d.get("error") if isinstance(d, dict) else None
+    if isinstance(err, dict):
+        raise GuardRpcError(err.get("code"), str(err.get("message", "")))
     txt = "".join(c.get("text", "")
                   for c in (d.get("result") or {}).get("content", []))
     inner = json.loads(txt) if txt.strip().startswith(("{", "[")) else {}
@@ -334,7 +424,36 @@ def main():
                     help=f"分层抽样条数（默认 {SAMPLE_N}）")
     args = ap.parse_args()
 
-    admin_key = load_env(ENV_PATH).get("MEMORIA_ADMIN_KEY", "")
+    try:
+        admin_key, env_path, warns = resolve_admin_key()
+    except GuardAuthError as e:
+        print(f"[guard] FATAL: {e.message}")
+        alert = {
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "status": "MONITOR_ERROR",
+            "error": "auth",
+            "detail": e.message,
+            "env_path": "",
+            "namespace": NS,
+            "exit_hint": 2,
+        }
+        try:
+            with open(ALERT, "w", encoding="utf-8") as f:
+                json.dump(alert, f, ensure_ascii=False, indent=2)
+            print(f"告警快照 -> {ALERT} (status=MONITOR_ERROR, error=auth)")
+        except Exception as e2:
+            print(f"[guard] 告警写入失败: {e2}")
+        sys.exit(2)
+    for w in warns:
+        print(f"[guard] 警告：{w}")
+    first_cand = env_candidates()[0]
+    if _path_key(env_path) != _path_key(first_cand):
+        if os.environ.get("MEMORIA_ENV_PATH") and \
+                _path_key(first_cand) == _path_key(os.environ["MEMORIA_ENV_PATH"]):
+            print(f"[guard] MEMORIA_ENV_PATH 指向的 {first_cand} 密钥被拒，"
+                  f"已改用权威文件 {env_path}")
+        else:
+            print(f"[guard] 候选 {first_cand} 密钥被拒，已改用权威文件 {env_path}")
     rows = sample_memories(DB, args.sample_n)
     if not rows:
         print(f"[guard] FATAL: 命名空间 {NS} 无可用记忆（或库不可达 {DB}）")
@@ -344,8 +463,10 @@ def main():
         reset_cold(DB)
 
     n_full = n_content_kw = n_tag = 0
-    n_attempt_full = 0
+    n_attempt_full = n_attempt_kw = n_attempt_tag = 0
     hit_full = hit_content_kw = hit_tag = hit_full10 = 0
+    rpc_errors = rpc_errors_full = 0
+    rpc_first_error = None
     detail = []
     layers = {"empty": 0, "auto_consolidated": 0, "normal": 0}
     t0 = time.time()
@@ -358,6 +479,13 @@ def main():
         full_q = (content or "")[:4000]
         try:
             top = recall_topk(full_q, admin_key, K)
+        except GuardRpcError as e:
+            rpc_errors += 1
+            rpc_errors_full += 1
+            if rpc_first_error is None:
+                rpc_first_error = {"code": e.code, "message": e.message}
+            print("  full recall FAIL:", e)
+            continue
         except Exception as e:
             print("  full recall FAIL:", e)
             continue
@@ -371,12 +499,18 @@ def main():
         content_kw_q = extract_content_query(content)
         content_kw_rank = None
         if content_kw_q:
+            n_attempt_kw += 1
             try:
                 top_kw = recall_topk(content_kw_q, admin_key, K)
                 ids = [x.get("memory_id") for x in top_kw]
                 content_kw_rank = ids.index(mid) + 1 if mid in ids else None
                 n_content_kw += 1
                 hit_content_kw += content_kw_rank is not None and content_kw_rank <= 5
+            except GuardRpcError as e:
+                rpc_errors += 1
+                if rpc_first_error is None:
+                    rpc_first_error = {"code": e.code, "message": e.message}
+                print("  content keyword recall FAIL:", e)
             except Exception as e:
                 print("  content keyword recall FAIL:", e)
 
@@ -384,12 +518,18 @@ def main():
         tag_q = extract_tag_query(tags)
         tag_rank = None
         if tag_q:
+            n_attempt_tag += 1
             try:
                 top_tag = recall_topk(tag_q, admin_key, K)
                 ids = [x.get("memory_id") for x in top_tag]
                 tag_rank = ids.index(mid) + 1 if mid in ids else None
                 n_tag += 1
                 hit_tag += tag_rank is not None and tag_rank <= 5
+            except GuardRpcError as e:
+                rpc_errors += 1
+                if rpc_first_error is None:
+                    rpc_first_error = {"code": e.code, "message": e.message}
+                print("  tag recall FAIL:", e)
             except Exception as e:
                 print("  tag recall FAIL:", e)
 
@@ -417,21 +557,31 @@ def main():
     tag_text = f"{tag_r5*100:.1f}%" if n_tag else "N/A"
     print(f"tags查询@5   : {tag_text}   (仅诊断，不参与告警)")
 
-    if full_r5 < FULL_WARN:
+    attempts = n_attempt_full + n_attempt_kw + n_attempt_tag
+    rpc_fatal = rpc_errors > 0 and (
+        (n_attempt_full > 0 and rpc_errors_full == n_attempt_full)
+        or rpc_errors * 5 >= attempts)
+    if rpc_fatal:
+        status = "MONITOR_ERROR"
+    elif full_r5 < FULL_WARN:
         status = "RECALL_DEGRADED"
     elif content_kw_r5 < CONTENT_KW_WARN:
         status = "SEMANTIC_DEGRADED"
     else:
         status = "OK"
-    if n_full == 0:
-        print(f"\n❌ GUARD ERROR：命名空间 {NS} 共 {n_attempt_full} 次 full recall 调用全部失败，"
-              f"无法连接 memoria（{MCP_URL}）或查询超时——判定为运行错误（exit 2），"
-              f"已跳过趋势写入以避免以 0% 污染历史")
-        sys.exit(2)
-    if n_content_kw == 0:
-        print(f"\n❌ GUARD ERROR：完整内容查询成功，但 {n_full} 次正文关键词 recall 全部失败/为空，"
-              f"无法计算 content_keyword@5——判定为运行错误（exit 2），已跳过趋势写入")
-        sys.exit(2)
+    if rpc_errors:
+        print(f"[guard] JSON-RPC 错误 {rpc_errors} 次（首条 "
+              f"{rpc_first_error['code']}: {rpc_first_error['message']}）")
+    if not rpc_fatal:
+        if n_full == 0:
+            print(f"\n❌ GUARD ERROR：命名空间 {NS} 共 {n_attempt_full} 次 full recall 调用全部失败，"
+                  f"无法连接 memoria（{MCP_URL}）或查询超时——判定为运行错误（exit 2），"
+                  f"已跳过趋势写入以避免以 0% 污染历史")
+            sys.exit(2)
+        if n_content_kw == 0:
+            print(f"\n❌ GUARD ERROR：完整内容查询成功，但 {n_full} 次正文关键词 recall 全部失败/为空，"
+                  f"无法计算 content_keyword@5——判定为运行错误（exit 2），已跳过趋势写入")
+            sys.exit(2)
 
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     detail_path = (args.json_out or os.environ.get("RECALL_DETAIL_JSON") or
@@ -480,8 +630,14 @@ def main():
             "consec_warn": CONSEC_WARN,
         },
         "namespace": NS,
-        "exit_hint": 0 if status == "OK" else 1,
+        "env_path": env_path,
+        "exit_hint": 2 if status == "MONITOR_ERROR" else (0 if status == "OK" else 1),
     }
+    if rpc_errors:
+        alert["rpc_errors"] = rpc_errors
+        alert["rpc_first_error"] = rpc_first_error
+    if status == "MONITOR_ERROR":
+        alert["error"] = "rpc"
     try:
         with open(ALERT, "w", encoding="utf-8") as f:
             json.dump(alert, f, ensure_ascii=False, indent=2)
@@ -489,6 +645,11 @@ def main():
     except Exception as e:
         print(f"[guard] 告警写入失败: {e}")
 
+    if status == "MONITOR_ERROR":
+        print(f"\n❌ GUARD ERROR：监测调用出现 {rpc_errors} 次 JSON-RPC 错误"
+              f"（首条 {rpc_first_error['code']}: {rpc_first_error['message']}）——"
+              f"判定为 MONITOR_ERROR（exit 2），非召回劣化")
+        sys.exit(2)
     if status == "OK":
         print("\n✅ 召回达标（完整内容@5 与 正文关键词@5 均正常；tags查询仅诊断）")
         sys.exit(0)
@@ -506,7 +667,11 @@ def main():
 
 
 def count_consecutive_degraded(trend_path):
-    """从趋势 CSV 尾部统计连续非 OK 次数（含本次）。文件缺失/空返回 0。"""
+    """从趋势 CSV 尾部统计连续召回劣化次数（含本次）。文件缺失/空返回 0。
+
+    只计 RECALL_DEGRADED / SEMANTIC_DEGRADED；MONITOR_ERROR 是监测链路自身故障，
+    既不算劣化也不延续连续计数（遇到即中断）。
+    """
     try:
         with open(trend_path, "r", encoding="utf-8") as f:
             lines = [ln.strip() for ln in f if ln.strip()]
@@ -523,7 +688,7 @@ def count_consecutive_degraded(trend_path):
         if len(parts) < 8:
             break
         status = parts[-1]
-        if status == "OK":
+        if status not in ("RECALL_DEGRADED", "SEMANTIC_DEGRADED"):
             break
         n += 1
     return n
