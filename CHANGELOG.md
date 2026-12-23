@@ -9,15 +9,21 @@
   `mem_seg(content)`。`mem_seg` 是唯一注册入口，在连接池的连接初始化与所有非池连接
   （`backup` / `ontology`）处注册。
 - `mem_au` 收敛为 `AFTER UPDATE OF content, tags`：只改 namespace / confirm_status / importance
-  的更新不再重建索引，外部直写连接（如主备同步的改标签）无需注册该函数。
+  的更新不再调用 `mem_seg`，不经 memoria 的直写连接（主备同步 helper 的改标签、改标签脚本）
+  无需注册该函数。**直写正文的连接必须注册 `mem_seg`**，否则报 `no such function: mem_seg`；
+  写正文一律经 memoria 接口。
+- 触发器随开关走（`sync_fts_triggers`，每次启动幂等执行，不设迁移标志）：开关关 → 旧版原样
+  触发器（写 `new.content` 原文、`mem_au` 为 `AFTER UPDATE`，与 0.4.x 逐字一致）；开关开 →
+  切词版。开关关着的库永远能被旧二进制接手。
 - 存量：`migrate_fts_seg_rebuild`（flag `fts_seg_index_v1`）仅当开关打开且 flag 未置位时，按切词
-  文本整体重建 `memories_fts`；开关为关时不动，日后第一次打开开关时重建一次。触发器改写由
-  `migrate_fts_seg_triggers`（flag `fts_seg_triggers_v1`）完成，建表与迁移共用同一份 SQL 文本。
-- 回滚须知：回退到不含 `mem_seg` 的旧二进制前，须先 DROP 三个触发器并按旧定义重建
-  （写 `new.content` 原文、`mem_au` 为 `AFTER UPDATE`），否则旧二进制写入时报
+  文本整体重建 `memories_fts`；开关为关时不动，日后第一次打开开关时重建一次。
+- 回滚须知：开关打开过的库要回退到不含 `mem_seg` 的旧二进制，先用新二进制**关掉开关**启动
+  一次（触发器自动回到旧版），或手工 DROP 三个触发器并按旧定义重建；否则旧二进制写入时报
   `no such function: mem_seg`。已切词的索引对旧查询写法仍然可用，不必回退数据。
-- 测试：`src/storage/sqlite.rs`（触发器文本、裸连接只改 namespace 成功、迁移幂等、重建门槛、
-  重建后单词可命中）。
+- 开关打开后又关掉、期间有新写入，再打开时不会重建（flag 已置位），那批行是原文索引；
+  需要彻底切词时删掉 `migration_flags` 里的 `fts_seg_index_v1` 后重启。
+- 测试：`src/storage/sqlite.rs`（默认旧版触发器、随开关来回切换、裸连接只改非索引列成功而
+  直写正文失败并给出明确错误、重建门槛、重建后单词可命中）。
 
 ### 关键词通道短块降权（`MEMORIA_KW_SHORT_PENALTY`；阈值 `MEMORIA_KW_SHORT_CHARS`，默认 200）
 - 问题：FTS5 `bm25()` 的长度归一参数固定（b=0.75），只列小节标题的章节目录块在关键词通道占优。
@@ -27,7 +33,7 @@
 - 测试：`src/search/keyword.rs`。
 
 ### 升级须知
-- 两个开关默认关，行为与 0.4.0 一致。
+- 两个开关默认关，行为与 0.4.0 一致：库里仍是旧版原样触发器，旧二进制可随时接手。
 - 打开 `MEMORIA_FTS_TOKENIZE` 后的首次启动会整体重建全文索引，日志行
   `rebuilt memories_fts with segmented tokens (<行数> rows, <毫秒> ms)`；向量索引不受影响。
 

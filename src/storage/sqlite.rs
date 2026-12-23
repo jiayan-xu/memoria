@@ -235,8 +235,10 @@ pub fn init_core_tables(pool: &SqlitePool) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_msg_session ON messages(session_id);
     ").map_err(|e| format!("create tables: {}", e))?;
 
-    // FTS5 同步触发器（建表与迁移重建共用同一份 SQL 文本，见 FTS_SEG_TRIGGERS_SQL）
-    conn.execute_batch(FTS_SEG_TRIGGERS_SQL)
+    // FTS5 同步触发器：随 `MEMORIA_FTS_TOKENIZE` 选版本（建表与迁移重建共用同一份 SQL 文本，
+    // 见 FTS_LEGACY_TRIGGERS_SQL / FTS_SEG_TRIGGERS_SQL）。IF NOT EXISTS 不会替换库里的旧触发器，
+    // 存量库的版本对齐由下面的 sync_fts_triggers 完成。
+    conn.execute_batch(fts_triggers_sql())
         .map_err(|e| format!("create memories_fts triggers: {}", e))?;
 
     // 折叠增量迁移，确保任何调用方（含集成测试）拿到完整 schema（P0-2 根治：
@@ -252,17 +254,37 @@ pub fn init_core_tables(pool: &SqlitePool) -> Result<(), String> {
     migrate_hype_vectors(pool)?;
     migrate_consolidation_log(pool)?;
     migrate_memories_fts_tags(pool)?;
-    migrate_fts_seg_triggers(pool)?;
+    sync_fts_triggers(pool)?;
     migrate_fts_seg_rebuild(pool)?;
 
     Ok(())
 }
 
-/// memories_fts 同步触发器（S2）：索引侧走 `mem_seg(...)`（开关关时恒等变换），
-/// 且 `mem_au` 收敛为 `AFTER UPDATE OF content, tags`——只改 namespace / confirm_status /
-/// importance 等非索引列的 UPDATE 不再重建 FTS（也不再调用 mem_seg，外部直写连接无需
-/// 注册该函数）。
-/// 建表（init_core_tables）与迁移重建共用同一份 SQL 文本（单一事实源）。
+/// memories_fts 同步触发器（旧版原样）：索引文本不切词，任何列的 UPDATE 都重建 FTS。
+/// `MEMORIA_FTS_TOKENIZE` 关闭时使用——与 0.4.x 逐字一致，不引用任何自定义函数：
+/// 外部直写方与旧版二进制都可照常读写，回滚不必动库。
+const FTS_LEGACY_TRIGGERS_SQL: &str = "
+    CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON memories BEGIN
+        INSERT INTO memories_fts(rowid, content, tags, namespace)
+        VALUES (new.rowid, new.content, new.tags, new.namespace);
+    END;
+    CREATE TRIGGER IF NOT EXISTS mem_ad AFTER DELETE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, tags, namespace)
+        VALUES ('delete', old.rowid, old.content, old.tags, old.namespace);
+    END;
+    CREATE TRIGGER IF NOT EXISTS mem_au AFTER UPDATE ON memories BEGIN
+        INSERT INTO memories_fts(memories_fts, rowid, content, tags, namespace)
+        VALUES ('delete', old.rowid, old.content, old.tags, old.namespace);
+        INSERT INTO memories_fts(rowid, content, tags, namespace)
+        VALUES (new.rowid, new.content, new.tags, new.namespace);
+    END;
+";
+
+/// memories_fts 同步触发器（索引侧切词，`MEMORIA_FTS_TOKENIZE` 打开时使用）：索引文本走
+/// `mem_seg(...)`，且 `mem_au` 收敛为 `AFTER UPDATE OF content, tags`——只改 namespace /
+/// confirm_status / importance 等非索引列的 UPDATE 不调用 mem_seg，不经 memoria 的直写连接
+/// （主备同步 helper 的改标签、改标签脚本）无需注册该函数即可执行；
+/// 但直写正文的连接必须注册 mem_seg，否则报 no such function。
 const FTS_SEG_TRIGGERS_SQL: &str = "
     CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON memories BEGIN
         INSERT INTO memories_fts(rowid, content, tags, namespace)
@@ -280,50 +302,54 @@ const FTS_SEG_TRIGGERS_SQL: &str = "
     END;
 ";
 
-const FTS_SEG_TRIGGERS_FLAG: &str = "fts_seg_triggers_v1";
+/// 当前进程该用的那一份触发器 SQL：开关开 → 切词版；关 → 旧版原样。
+fn fts_triggers_sql_for(enabled: bool) -> &'static str {
+    if enabled {
+        FTS_SEG_TRIGGERS_SQL
+    } else {
+        FTS_LEGACY_TRIGGERS_SQL
+    }
+}
 
-/// 丢掉并按 `FTS_SEG_TRIGGERS_SQL` 重建三个同步触发器（须在已注册 mem_seg 的连接上执行——
-/// 触发器引用函数名，SQLite 在触发时才解析，但后续写入依赖函数存在）。
-fn install_fts_seg_triggers(conn: &rusqlite::Connection) -> Result<(), String> {
+fn fts_triggers_sql() -> &'static str {
+    fts_triggers_sql_for(crate::storage::fts5::fts_tokenize_enabled())
+}
+
+/// 丢掉并重建三个同步触发器。切词版引用 `mem_seg`：SQLite 在触发时才解析函数名，
+/// 建触发器本身不需要函数存在。
+fn install_fts_triggers_for(conn: &rusqlite::Connection, enabled: bool) -> Result<(), String> {
     conn.execute_batch(
         "DROP TRIGGER IF EXISTS mem_ai;
          DROP TRIGGER IF EXISTS mem_ad;
          DROP TRIGGER IF EXISTS mem_au;",
     )
     .map_err(|e| format!("drop memories_fts triggers: {}", e))?;
-    conn.execute_batch(FTS_SEG_TRIGGERS_SQL)
+    conn.execute_batch(fts_triggers_sql_for(enabled))
         .map_err(|e| format!("create memories_fts triggers: {}", e))
 }
 
-/// FTS 同步触发器迁移（S2）：一次性（flag `fts_seg_triggers_v1`）DROP 三个旧触发器并
-/// 按新定义重建。幂等：flag 已置位则跳过。
-pub fn migrate_fts_seg_triggers(pool: &SqlitePool) -> Result<(), String> {
+fn install_fts_triggers(conn: &rusqlite::Connection) -> Result<(), String> {
+    install_fts_triggers_for(conn, crate::storage::fts5::fts_tokenize_enabled())
+}
+
+/// FTS 同步触发器随开关对齐（每次启动幂等执行，不设迁移标志）：开关开 → 切词版；
+/// 开关关 → 旧版原样。触发器形态是「当前进程 + 开关」的属性，而不是库的一次性状态——
+/// 开关关着的库永远能被旧版二进制接手（旧版不注册 mem_seg），回滚不必动库。
+/// 须在 [`migrate_fts_seg_rebuild`] 之前执行：开关第一次打开时先把触发器换成切词版，
+/// 再整体重建索引，此后新写入与存量同为切词文本。
+pub fn sync_fts_triggers(pool: &SqlitePool) -> Result<(), String> {
+    sync_fts_triggers_with(pool, crate::storage::fts5::fts_tokenize_enabled())
+}
+
+/// 可注入开关的实现（单测用：进程级开关默认关且有缓存，测试里切不了）。
+pub(crate) fn sync_fts_triggers_with(pool: &SqlitePool, enabled: bool) -> Result<(), String> {
     let conn = pool.get().map_err(|e| format!("pool get: {}", e))?;
-    let done: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM migration_flags WHERE flag = ?1",
-            rusqlite::params![FTS_SEG_TRIGGERS_FLAG],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    if done > 0 {
-        return Ok(());
-    }
     let tx = conn
         .unchecked_transaction()
-        .map_err(|e| format!("begin fts seg triggers migration: {}", e))?;
-    install_fts_seg_triggers(&tx)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO migration_flags (flag) VALUES (?1)",
-        rusqlite::params![FTS_SEG_TRIGGERS_FLAG],
-    )
-    .map_err(|e| format!("set fts seg triggers flag: {}", e))?;
+        .map_err(|e| format!("begin fts triggers sync: {}", e))?;
+    install_fts_triggers_for(&tx, enabled)?;
     tx.commit()
-        .map_err(|e| format!("commit fts seg triggers migration: {}", e))?;
-    println!(
-        "[Memoria] Migration: rebuilt memories_fts sync triggers (mem_seg, update-of content/tags)"
-    );
-    Ok(())
+        .map_err(|e| format!("commit fts triggers sync: {}", e))
 }
 
 /// P1 写入整合可观测：每次 ADD/UPDATE/NOOP/FAIL_OPEN 落一行，供
@@ -412,7 +438,7 @@ pub fn migrate_memories_fts_tags(pool: &SqlitePool) -> Result<(), String> {
              SELECT rowid, mem_seg(content), tags, namespace FROM memories;",
     )
     .map_err(|e| format!("migrate memories_fts tags: {}", e))?;
-    install_fts_seg_triggers(&tx)?;
+    install_fts_triggers(&tx)?;
     tx.commit()
         .map_err(|e| format!("commit memories_fts tags migration: {}", e))?;
     println!("[Memoria] Migration: rebuilt memories_fts with tags column + sync triggers");
@@ -442,6 +468,9 @@ fn rebuild_fts_seg_on(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// FTS 索引侧切词的存量重建（S3）：仅当 `MEMORIA_FTS_TOKENIZE` 打开且 flag 未置位时，
 /// 按切词文本整体重建 `memories_fts`。开关为关且 flag 未置位 → 什么都不做（日后第一次
 /// 打开开关时在这里重建一次）。只重建全文索引，不动 memories 与向量索引。
+/// 调用前须先 [`sync_fts_triggers`]（`init_core_tables` 与 main 均按此顺序）。
+/// 注意：开关打开后又关掉、期间有新写入，再打开时 flag 已置位不会重建，那批行是原文索引——
+/// 需要彻底切词时删掉 migration_flags 里的 `fts_seg_index_v1` 后重启。
 pub fn migrate_fts_seg_rebuild(pool: &SqlitePool) -> Result<(), String> {
     migrate_fts_seg_rebuild_with(pool, crate::storage::fts5::fts_tokenize_enabled())
 }
@@ -470,7 +499,7 @@ pub(crate) fn migrate_fts_seg_rebuild_with(pool: &SqlitePool, enabled: bool) -> 
         .unchecked_transaction()
         .map_err(|e| format!("begin fts seg rebuild: {}", e))?;
     rebuild_fts_seg_on(&tx).map_err(|e| format!("rebuild memories_fts segmented: {}", e))?;
-    install_fts_seg_triggers(&tx)?;
+    install_fts_triggers_for(&tx, true)?;
     let rows: i64 = tx
         .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
         .unwrap_or(0);
@@ -1899,8 +1928,18 @@ mod tests {
     }
 
     #[test]
-    fn triggers_index_mem_seg_and_update_only_content_tags() {
-        let (_dir, pool, _db) = bootstrap("fts_seg_trig");
+    fn triggers_default_to_legacy_and_follow_switch() {
+        let (_dir, pool, _db) = bootstrap("fts_trig_switch");
+        // 进程级开关默认关：建表出来就是旧版原样触发器（外部直写与旧版二进制都不依赖 mem_seg）
+        let ai = trigger_sql(&pool, "mem_ai");
+        assert!(ai.contains("VALUES (new.rowid, new.content, new.tags, new.namespace)"), "mem_ai: {ai}");
+        assert!(!ai.contains("mem_seg("), "开关关不得引用 mem_seg: {ai}");
+        let au = trigger_sql(&pool, "mem_au");
+        assert!(au.contains("AFTER UPDATE ON memories"), "开关关保持旧版 mem_au: {au}");
+        assert_eq!(flag_count(&pool, "fts_seg_triggers_v1"), 0, "触发器对齐不设迁移标志");
+
+        // 开关开：换成切词版
+        sync_fts_triggers_with(&pool, true).expect("sync on");
         let ai = trigger_sql(&pool, "mem_ai");
         assert!(ai.contains("mem_seg(new.content)"), "mem_ai: {ai}");
         assert!(ai.contains("new.tags"), "mem_ai 仍须同步 tags: {ai}");
@@ -1913,12 +1952,33 @@ mod tests {
         );
         assert!(au.contains("mem_seg(old.content)"), "mem_au: {au}");
         assert!(au.contains("mem_seg(new.content)"), "mem_au: {au}");
-        assert_eq!(flag_count(&pool, FTS_SEG_TRIGGERS_FLAG), 1);
+
+        // 再关掉：回到旧版原样（存量库不会被绑死在 mem_seg 上，旧版二进制可接手）
+        sync_fts_triggers_with(&pool, false).expect("sync off");
+        assert!(
+            !trigger_sql(&pool, "mem_ai").contains("mem_seg("),
+            "开关关后不得残留 mem_seg: {}",
+            trigger_sql(&pool, "mem_ai")
+        );
+        assert!(trigger_sql(&pool, "mem_au").contains("AFTER UPDATE ON memories"));
+        // 重复执行幂等：触发器仍齐全可用
+        sync_fts_triggers_with(&pool, false).expect("sync off again");
+        for name in ["mem_ai", "mem_ad", "mem_au"] {
+            assert!(!trigger_sql(&pool, name).is_empty(), "{name} 丢失");
+        }
+        pool.get()
+            .unwrap()
+            .execute(
+                "INSERT INTO memories(id, namespace, content) VALUES('m-sync', 'ns', '触发器对齐后写入')",
+                [],
+            )
+            .expect("insert after sync");
     }
 
     #[test]
     fn bare_connection_non_indexed_updates_succeed() {
         let (_dir, pool, db_path) = bootstrap("fts_seg_bare");
+        sync_fts_triggers_with(&pool, true).expect("seg triggers");
         pool.get()
             .unwrap()
             .execute(
@@ -1926,7 +1986,7 @@ mod tests {
                 [],
             )
             .expect("insert");
-        // 不注册 mem_seg 的裸连接（模拟外部直写：主备同步 helper relabel 改 namespace）
+        // 不注册 mem_seg 的裸连接（模拟外部直写：主备同步 helper relabel、改标签脚本）
         let conn = rusqlite::Connection::open(&db_path).expect("bare conn");
         conn.execute(
             "UPDATE memories SET namespace = 'ns2' WHERE id = 'm-bare'",
@@ -1943,30 +2003,46 @@ mod tests {
             [],
         )
         .expect("bare UPDATE importance 必须成功");
-    }
-
-    #[test]
-    fn trigger_migration_is_idempotent() {
-        let (_dir, pool, _db) = bootstrap("fts_seg_trig_idem");
-        // flag 已置位：再次调用不得重做（用哨兵触发器验证 gate）
-        pool.get()
-            .unwrap()
-            .execute_batch(
-                "DROP TRIGGER mem_ai;
-                 CREATE TRIGGER mem_ai AFTER INSERT ON memories BEGIN SELECT 1; END;",
+        // 边界：直写正文的裸连接会失败（切词触发器需要 mem_seg）——这是有意的约束，
+        // 写正文必须经 memoria 或注册了 mem_seg 的连接。
+        let err = conn
+            .execute(
+                "UPDATE memories SET content = '新正文' WHERE id = 'm-bare'",
+                [],
             )
-            .expect("sentinel trigger");
-        migrate_fts_seg_triggers(&pool).expect("second run");
+            .expect_err("bare UPDATE content 应失败");
         assert!(
-            trigger_sql(&pool, "mem_ai").contains("SELECT 1"),
-            "flag 已置位 → 不重做"
+            err.to_string().contains("no such function: mem_seg"),
+            "错误信息应指向 mem_seg: {err}"
         );
-        assert_eq!(flag_count(&pool, FTS_SEG_TRIGGERS_FLAG), 1);
+        // 关掉开关后触发器回到旧版（回滚路径）：新开的直写连接立即恢复旧版行为。
+        sync_fts_triggers_with(&pool, false).expect("legacy triggers");
+        let fresh = rusqlite::Connection::open(&db_path).expect("fresh bare conn");
+        fresh
+            .execute(
+                "UPDATE memories SET content = '新正文' WHERE id = 'm-bare'",
+                [],
+            )
+            .expect("旧版触发器下 新连接 UPDATE content 应成功");
+        // 仍开着的旧连接缓存着切词版触发器：下一条改正文的语句在编译阶段就因函数不存在失败
+        // （没走到运行时的 schema 版本比对），做一次读之后即恢复。只报错、不损坏数据。
+        let stale = conn
+            .execute(
+                "UPDATE memories SET content = '再改' WHERE id = 'm-bare'",
+                [],
+            )
+            .expect_err("缓存旧 schema 的连接应失败一次");
+        assert!(stale.to_string().contains("no such function: mem_seg"), "{stale}");
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+            .expect("read");
+        conn.execute("UPDATE memories SET content = '再改' WHERE id = 'm-bare'", [])
+            .expect("读过一次后应恢复");
     }
 
     #[test]
     fn trigger_indexes_segmented_content_when_mem_seg_enabled() {
         let (_dir, pool, db_path) = bootstrap("fts_seg_on");
+        sync_fts_triggers_with(&pool, true).expect("seg triggers");
         // 开关打开的连接（直接验证触发器索引切词文本；进程级开关默认关）
         let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
         fts5::register_sql_functions_with(&raw, true).expect("register enabled");
@@ -2087,7 +2163,7 @@ mod tests {
         fts5::register_sql_functions_with(&raw, true).expect("register enabled");
         let tx = raw.unchecked_transaction().expect("tx");
         rebuild_fts_seg_on(&tx).expect("rebuild");
-        install_fts_seg_triggers(&tx).expect("triggers");
+        install_fts_triggers_for(&tx, true).expect("triggers");
         tx.commit().expect("commit");
         let conn = pool.get().unwrap();
         let after: i64 = conn

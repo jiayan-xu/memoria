@@ -210,8 +210,9 @@ fn main() {
     storage::migrate_phasea_p1(&pool).expect("migration: phasea p1");
     // P0/P1: memory_relations CHECK 扩展 updates|extends|derives
     storage::migrate_memory_relation_types(&pool).expect("migration: relation types");
-    // FTS 同步触发器（mem_seg 索引切词 + 仅 content/tags 变化时重建，一次性）
-    storage::migrate_fts_seg_triggers(&pool).expect("migration: fts seg triggers");
+    // FTS 同步触发器随 MEMORIA_FTS_TOKENIZE 对齐：开 → mem_seg 切词版（仅 content/tags
+    // 变化时重建）；关 → 旧版原样。每次启动幂等执行。
+    storage::sync_fts_triggers(&pool).expect("migration: fts sync triggers");
     // FTS 索引侧切词的存量重建（仅 MEMORIA_FTS_TOKENIZE 打开时执行一次）
     storage::migrate_fts_seg_rebuild(&pool).expect("migration: fts seg rebuild");
     // P2-2: 配额计数表（滥用防护，按 ns 限额）
