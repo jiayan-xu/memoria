@@ -5,25 +5,30 @@
 ### 全文索引侧切词（`MEMORIA_FTS_TOKENIZE`）
 - 问题：`memories_fts` 索引原文，一段连续中文算一个 token，查询侧 jieba 切出的词匹配不上，
   中文关键词只能靠 24 字以内的 LIKE 兜底。
-- 修复：新增 SQLite 标量函数 `mem_seg`（`src/storage/fts5.rs`），三个同步触发器改为索引
-  `mem_seg(content)`。`mem_seg` 是唯一注册入口，在连接池的连接初始化与所有非池连接
-  （`backup` / `ontology`）处注册。
+- 修复：新增 SQLite 标量函数 `mem_seg`（`src/storage/fts5.rs`，jieba `cut(text, true)` 分词、带
+  HMM 新词发现），三个同步触发器改为索引 `mem_seg(content)`。`mem_seg` 是唯一注册入口，在
+  连接池的连接初始化与所有非池连接（`backup` / `ontology`）处注册。
 - `mem_au` 收敛为 `AFTER UPDATE OF content, tags`：只改 namespace / confirm_status / importance
   的更新不再调用 `mem_seg`，不经 memoria 的直写连接（主备同步 helper 的改标签、改标签脚本）
   无需注册该函数。**直写正文的连接必须注册 `mem_seg`**，否则报 `no such function: mem_seg`；
-  写正文一律经 memoria 接口。
-- 触发器随开关走（`sync_fts_triggers`，每次启动幂等执行，不设迁移标志）：开关关 → 旧版原样
-  触发器（写 `new.content` 原文、`mem_au` 为 `AFTER UPDATE`，与 0.4.x 逐字一致）；开关开 →
-  切词版。开关关着的库永远能被旧二进制接手。
-- 存量：`migrate_fts_seg_rebuild`（flag `fts_seg_index_v1`）仅当开关打开且 flag 未置位时，按切词
-  文本整体重建 `memories_fts`；开关为关时不动，日后第一次打开开关时重建一次。
+  写正文一律经 memoria 接口。切词版索引里 `namespace` 列不参与索引（查询侧按
+  `memories.namespace` 过滤），所以只改 namespace 不需要重建索引行。
+- 索引与触发器随开关走，且永远一致（`sync_fts_index`，每次启动调用，一个事务内完成）。
+  不变量：`fts_seg_index_v1` 已置位 ⟺ 索引按切词文本建、触发器是切词版。
+  - 开关开、标志未置位 → 按切词整体重建，装切词触发器，置标志；
+  - 开关关、标志已置位 → 按原文整体重建回去，装旧版触发器（写 `new.content` 原文、
+    `mem_au` 为 `AFTER UPDATE`，与 0.4.x 语义一致），清标志；
+  - 其余只对齐触发器。开关关着的库永远能被旧二进制接手。
+- 为什么关掉开关也要重建：外部内容表上 FTS `'delete'` 的取值必须与建索引时一致。切词索引配
+  旧版触发器，改正文/删除时删的是原文 token，旧词残留在索引里（假命中）；关着开关期间写入的
+  原文索引行，重开开关后在切词触发器下改正文/删除会报 `database disk image is malformed`
+  （语句失败、库不坏，但不会自愈）。两个方向都整体重建，回滚、再升级、来回切换都不留混合索引。
 - 回滚须知：开关打开过的库要回退到不含 `mem_seg` 的旧二进制，先用新二进制**关掉开关**启动
-  一次（触发器自动回到旧版），或手工 DROP 三个触发器并按旧定义重建；否则旧二进制写入时报
-  `no such function: mem_seg`。已切词的索引对旧查询写法仍然可用，不必回退数据。
-- 开关打开后又关掉、期间有新写入，再打开时不会重建（flag 已置位），那批行是原文索引；
-  需要彻底切词时删掉 `migration_flags` 里的 `fts_seg_index_v1` 后重启。
-- 测试：`src/storage/sqlite.rs`（默认旧版触发器、随开关来回切换、裸连接只改非索引列成功而
-  直写正文失败并给出明确错误、重建门槛、重建后单词可命中）。
+  一次（自动重建回原文索引、装回旧版触发器、清标志），或用配套脚本把索引与触发器一并回退；
+  只换触发器、不回退索引会让旧词残留。否则旧二进制写入时报 `no such function: mem_seg`。
+- 测试：`src/storage/sqlite.rs`（默认旧版触发器、随开关来回切换、开→关→写入→开 整个生命周期
+  不留混合索引、裸连接只改非索引列成功而直写正文失败并给出明确错误、重建后单词可命中、
+  namespace 列不参与索引且只改 namespace 后再改正文/删除完整性仍 ok）。
 
 ### 关键词通道短块降权（`MEMORIA_KW_SHORT_PENALTY`；阈值 `MEMORIA_KW_SHORT_CHARS`，默认 240）
 - 问题：FTS5 `bm25()` 的长度归一参数固定（b=0.75），只列小节标题的章节目录块在关键词通道占优。
@@ -44,9 +49,10 @@
 - 测试：`src/search/keyword.rs`。
 
 ### 升级须知
-- 两个开关默认关，行为与 0.4.0 一致：库里仍是旧版原样触发器，旧二进制可随时接手。
+- 两个开关默认关，行为与 0.4.0 一致：库里仍是旧版原样触发器与原文索引，旧二进制可随时接手。
 - 打开 `MEMORIA_FTS_TOKENIZE` 后的首次启动会整体重建全文索引，日志行
-  `rebuilt memories_fts with segmented tokens (<行数> rows, <毫秒> ms)`；向量索引不受影响。
+  `rebuilt memories_fts with segmented tokens (<行数> rows, <毫秒> ms)`（本库 23,977 行约 3 秒）；
+  向量索引不受影响。关掉开关后的首次启动同样整体重建回原文（日志 `with raw tokens`）。
 
 ### 本版本一并收入（v0.4.0 以来合并的 PR #19–#45）
 - 检索守护：tags 入 `memories_fts` 与分层双口径（#38）、文档头剥离（#42）、JSON-RPC 错误上抛（#45）。

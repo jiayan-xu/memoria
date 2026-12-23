@@ -237,7 +237,7 @@ pub fn init_core_tables(pool: &SqlitePool) -> Result<(), String> {
 
     // FTS5 同步触发器：随 `MEMORIA_FTS_TOKENIZE` 选版本（建表与迁移重建共用同一份 SQL 文本，
     // 见 FTS_LEGACY_TRIGGERS_SQL / FTS_SEG_TRIGGERS_SQL）。IF NOT EXISTS 不会替换库里的旧触发器，
-    // 存量库的版本对齐由下面的 sync_fts_triggers 完成。
+    // 存量库的版本对齐由下面的 sync_fts_index 完成。
     conn.execute_batch(fts_triggers_sql())
         .map_err(|e| format!("create memories_fts triggers: {}", e))?;
 
@@ -254,15 +254,14 @@ pub fn init_core_tables(pool: &SqlitePool) -> Result<(), String> {
     migrate_hype_vectors(pool)?;
     migrate_consolidation_log(pool)?;
     migrate_memories_fts_tags(pool)?;
-    sync_fts_triggers(pool)?;
-    migrate_fts_seg_rebuild(pool)?;
+    sync_fts_index(pool)?;
 
     Ok(())
 }
 
 /// memories_fts 同步触发器（旧版原样）：索引文本不切词，任何列的 UPDATE 都重建 FTS。
-/// `MEMORIA_FTS_TOKENIZE` 关闭时使用——与 0.4.x 逐字一致，不引用任何自定义函数：
-/// 外部直写方与旧版二进制都可照常读写，回滚不必动库。
+/// `MEMORIA_FTS_TOKENIZE` 关闭时使用——与 0.4.x 的触发器语义一致（仅文本缩进不同），
+/// 不引用任何自定义函数：外部直写方与旧版二进制都可照常读写。
 const FTS_LEGACY_TRIGGERS_SQL: &str = "
     CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON memories BEGIN
         INSERT INTO memories_fts(rowid, content, tags, namespace)
@@ -282,8 +281,9 @@ const FTS_LEGACY_TRIGGERS_SQL: &str = "
 
 /// memories_fts 同步触发器（索引侧切词，`MEMORIA_FTS_TOKENIZE` 打开时使用）：索引文本走
 /// `mem_seg(...)`，且 `mem_au` 收敛为 `AFTER UPDATE OF content, tags`——只改 namespace /
-/// confirm_status / importance 等非索引列的 UPDATE 不调用 mem_seg，不经 memoria 的直写连接
-/// （主备同步 helper 的改标签、改标签脚本）无需注册该函数即可执行；
+/// confirm_status / importance 等列的 UPDATE 不调用 mem_seg，不经 memoria 的直写连接
+/// （主备同步 helper 的改标签、改标签脚本）无需注册该函数即可执行；namespace 列在切词版
+/// 索引里不参与索引（见 `rebuild_fts_on`），所以只改它不需要重建索引。
 /// 但直写正文的连接必须注册 mem_seg，否则报 no such function。
 const FTS_SEG_TRIGGERS_SQL: &str = "
     CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON memories BEGIN
@@ -332,16 +332,9 @@ fn install_fts_triggers(conn: &rusqlite::Connection) -> Result<(), String> {
     install_fts_triggers_for(conn, crate::storage::fts5::fts_tokenize_enabled())
 }
 
-/// FTS 同步触发器随开关对齐（每次启动幂等执行，不设迁移标志）：开关开 → 切词版；
-/// 开关关 → 旧版原样。触发器形态是「当前进程 + 开关」的属性，而不是库的一次性状态——
-/// 开关关着的库永远能被旧版二进制接手（旧版不注册 mem_seg），回滚不必动库。
-/// 须在 [`migrate_fts_seg_rebuild`] 之前执行：开关第一次打开时先把触发器换成切词版，
-/// 再整体重建索引，此后新写入与存量同为切词文本。
-pub fn sync_fts_triggers(pool: &SqlitePool) -> Result<(), String> {
-    sync_fts_triggers_with(pool, crate::storage::fts5::fts_tokenize_enabled())
-}
-
-/// 可注入开关的实现（单测用：进程级开关默认关且有缓存，测试里切不了）。
+/// 可注入开关的「只对齐触发器」实现（单测用）。正常启动路径走 [`sync_fts_index`]：
+/// 触发器与索引在同一个事务里对齐，不会出现「触发器已换、索引还没重建」的窗口。
+#[cfg(test)]
 pub(crate) fn sync_fts_triggers_with(pool: &SqlitePool, enabled: bool) -> Result<(), String> {
     let conn = pool.get().map_err(|e| format!("pool get: {}", e))?;
     let tx = conn
@@ -447,74 +440,115 @@ pub fn migrate_memories_fts_tags(pool: &SqlitePool) -> Result<(), String> {
 
 const FTS_SEG_REBUILD_FLAG: &str = "fts_seg_index_v1";
 
-/// 在给定连接上按切词文本整体重建 `memories_fts`（连接须已注册 `mem_seg`）。
+/// 在给定连接上整体重建 `memories_fts`：`enabled` → 按切词文本（连接须已注册 `mem_seg`），
+/// 且 `namespace` 列声明为 UNINDEXED；否则 → 按原文、与 0.4.x 相同的表结构。
 /// 外部内容表本身只是索引，重建不丢业务数据；调用方负责事务、触发器与 flag。
-fn rebuild_fts_seg_on(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
+///
+/// 切词版 `mem_au` 只在 content / tags 变化时重建，只改 namespace 的更新（归档改标签、
+/// 主备同步 helper 的改标签）不进索引——若这一列参与索引，这些行的索引里会留着旧命名空间
+/// 的词，下次按新值做 FTS delete 时对不上。查询侧按 `memories.namespace` 过滤（JOIN），
+/// 从不依赖索引里的这一列。
+fn rebuild_fts_on(conn: &rusqlite::Connection, enabled: bool) -> rusqlite::Result<()> {
+    let (columns, text) = if enabled {
+        ("content, tags, namespace UNINDEXED", "mem_seg(content)")
+    } else {
+        ("content, tags, namespace", "content")
+    };
+    conn.execute_batch(&format!(
         "DROP TRIGGER IF EXISTS mem_ai;
          DROP TRIGGER IF EXISTS mem_ad;
          DROP TRIGGER IF EXISTS mem_au;
          DROP TABLE IF EXISTS memories_fts;
          CREATE VIRTUAL TABLE memories_fts USING fts5(
-             content, tags, namespace,
+             {columns},
              content='memories',
              content_rowid='rowid'
          );
          INSERT INTO memories_fts(rowid, content, tags, namespace)
-             SELECT rowid, mem_seg(content), tags, namespace FROM memories;",
-    )
+             SELECT rowid, {text}, tags, namespace FROM memories;"
+    ))
 }
 
-/// FTS 索引侧切词的存量重建（S3）：仅当 `MEMORIA_FTS_TOKENIZE` 打开且 flag 未置位时，
-/// 按切词文本整体重建 `memories_fts`。开关为关且 flag 未置位 → 什么都不做（日后第一次
-/// 打开开关时在这里重建一次）。只重建全文索引，不动 memories 与向量索引。
-/// 调用前须先 [`sync_fts_triggers`]（`init_core_tables` 与 main 均按此顺序）。
-/// 注意：开关打开后又关掉、期间有新写入，再打开时 flag 已置位不会重建，那批行是原文索引——
-/// 需要彻底切词时删掉 migration_flags 里的 `fts_seg_index_v1` 后重启。
-pub fn migrate_fts_seg_rebuild(pool: &SqlitePool) -> Result<(), String> {
-    migrate_fts_seg_rebuild_with(pool, crate::storage::fts5::fts_tokenize_enabled())
+/// 使全文索引与同步触发器同「当前开关」一致（每次启动调用，幂等；一个事务内完成）。
+///
+/// 不变量：`fts_seg_index_v1` 已置位 ⟺ `memories_fts` 按切词文本建、触发器是切词版。
+/// - 开关开、标志未置位 → 按切词整体重建，装切词触发器，置标志；
+/// - 开关关、标志已置位 → 按原文整体重建回去，装旧版触发器，清标志；
+/// - 其余 → 只对齐触发器。
+///
+/// 为什么关掉开关也要重建：外部内容表上 `'delete'` 的取值必须与建索引时一致。切词索引配
+/// 旧版触发器，改正文/删除时删的是原文 token，旧词残留在索引里（假命中）；反过来，关着
+/// 开关期间写入的原文索引行，重开开关后在切词触发器下改正文/删除会报
+/// `database disk image is malformed`（语句失败、库不坏，但不会自愈）。两个方向都整体重建，
+/// 回滚、再升级、来回切换都不会留下混合索引。只重建全文索引，不动 memories 与向量索引。
+pub fn sync_fts_index(pool: &SqlitePool) -> Result<(), String> {
+    sync_fts_index_with(pool, crate::storage::fts5::fts_tokenize_enabled())
 }
 
-/// 可注入开关的重建实现（单测用：进程级开关默认关且有缓存，无法在测试里切换）。
-pub(crate) fn migrate_fts_seg_rebuild_with(pool: &SqlitePool, enabled: bool) -> Result<(), String> {
-    if !enabled {
-        return Ok(());
-    }
+/// 可注入开关的实现（单测用：进程级开关默认关且有缓存，测试里切不了）。
+pub(crate) fn sync_fts_index_with(pool: &SqlitePool, enabled: bool) -> Result<(), String> {
     let conn = pool.get().map_err(|e| format!("pool get: {}", e))?;
-    let done: i64 = conn
+    sync_fts_index_on(&conn, enabled)
+}
+
+/// 在给定连接上执行（`enabled` 时连接须已注册切词版 `mem_seg`）。
+pub(crate) fn sync_fts_index_on(conn: &rusqlite::Connection, enabled: bool) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("begin fts index sync: {}", e))?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS migration_flags (
+            flag TEXT PRIMARY KEY,
+            applied_at TEXT DEFAULT (datetime('now'))
+        )",
+    )
+    .map_err(|e| format!("ensure migration_flags: {}", e))?;
+    let flag_set: bool = tx
         .query_row(
-            "SELECT COUNT(*) FROM migration_flags WHERE flag = ?1",
+            "SELECT EXISTS(SELECT 1 FROM migration_flags WHERE flag = ?1)",
             rusqlite::params![FTS_SEG_REBUILD_FLAG],
             |r| r.get(0),
         )
-        .unwrap_or(0);
-    if done > 0 {
-        return Ok(());
+        .map_err(|e| format!("read {}: {}", FTS_SEG_REBUILD_FLAG, e))?;
+    let rebuild = if enabled && !flag_set {
+        Some(true)
+    } else if !enabled && flag_set {
+        Some(false)
+    } else {
+        None
+    };
+    let mut rebuilt_rows = 0i64;
+    if let Some(seg) = rebuild {
+        rebuild_fts_on(&tx, seg).map_err(|e| format!("rebuild memories_fts: {}", e))?;
+        if seg {
+            tx.execute(
+                "INSERT OR IGNORE INTO migration_flags (flag) VALUES (?1)",
+                rusqlite::params![FTS_SEG_REBUILD_FLAG],
+            )
+            .map_err(|e| format!("set {}: {}", FTS_SEG_REBUILD_FLAG, e))?;
+        } else {
+            tx.execute(
+                "DELETE FROM migration_flags WHERE flag = ?1",
+                rusqlite::params![FTS_SEG_REBUILD_FLAG],
+            )
+            .map_err(|e| format!("clear {}: {}", FTS_SEG_REBUILD_FLAG, e))?;
+        }
+        rebuilt_rows = tx
+            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .unwrap_or(0);
     }
-    drop(conn);
-
-    let started = std::time::Instant::now();
-    let conn = pool.get().map_err(|e| format!("pool get: {}", e))?;
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| format!("begin fts seg rebuild: {}", e))?;
-    rebuild_fts_seg_on(&tx).map_err(|e| format!("rebuild memories_fts segmented: {}", e))?;
-    install_fts_triggers_for(&tx, true)?;
-    let rows: i64 = tx
-        .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
-        .unwrap_or(0);
-    tx.execute(
-        "INSERT OR IGNORE INTO migration_flags (flag) VALUES (?1)",
-        rusqlite::params![FTS_SEG_REBUILD_FLAG],
-    )
-    .map_err(|e| format!("set fts seg rebuild flag: {}", e))?;
+    install_fts_triggers_for(&tx, enabled)?;
     tx.commit()
-        .map_err(|e| format!("commit fts seg rebuild: {}", e))?;
-    println!(
-        "[Memoria] Migration: rebuilt memories_fts with segmented tokens ({} rows, {} ms)",
-        rows,
-        started.elapsed().as_millis()
-    );
+        .map_err(|e| format!("commit fts index sync: {}", e))?;
+    if let Some(seg) = rebuild {
+        println!(
+            "[Memoria] Migration: rebuilt memories_fts with {} tokens ({} rows, {} ms)",
+            if seg { "segmented" } else { "raw" },
+            rebuilt_rows,
+            started.elapsed().as_millis()
+        );
+    }
     Ok(())
 }
 
@@ -1936,7 +1970,7 @@ mod tests {
         assert!(!ai.contains("mem_seg("), "开关关不得引用 mem_seg: {ai}");
         let au = trigger_sql(&pool, "mem_au");
         assert!(au.contains("AFTER UPDATE ON memories"), "开关关保持旧版 mem_au: {au}");
-        assert_eq!(flag_count(&pool, "fts_seg_triggers_v1"), 0, "触发器对齐不设迁移标志");
+        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 0, "开关关的库不打重建标志");
 
         // 开关开：换成切词版
         sync_fts_triggers_with(&pool, true).expect("sync on");
@@ -2121,22 +2155,30 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_gated_by_switch_and_flag() {
-        let (_dir, pool, _db) = bootstrap("fts_seg_rebuild_gate");
-        // 开关关：不重建、不打 flag
+    fn index_follows_switch_in_both_directions() {
+        let (_dir, pool, _db) = bootstrap("fts_switch_gate");
+        // 从未切过词（标志未置位）、开关关：什么都不做（表被删掉也不会重建）
         drop_fts(&pool);
-        migrate_fts_seg_rebuild_with(&pool, false).expect("switch off");
-        assert_eq!(table_count(&pool, "memories_fts"), 0, "开关关不得重建");
-        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 0, "开关关不得打 flag");
-        // 开关开：重建并打 flag
-        migrate_fts_seg_rebuild_with(&pool, true).expect("switch on");
+        sync_fts_index_with(&pool, false).expect("off on raw db");
+        assert_eq!(table_count(&pool, "memories_fts"), 0, "原文库 + 开关关：不重建");
+        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 0);
+        assert!(trigger_sql(&pool, "mem_ai").contains("new.content"), "旧版触发器照常装回");
+        // 开关开：重建、置标志、切词触发器
+        sync_fts_index_with(&pool, true).expect("on");
         assert_eq!(table_count(&pool, "memories_fts"), 1, "开关开应重建");
         assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 1);
         assert!(trigger_sql(&pool, "mem_ai").contains("mem_seg(new.content)"));
-        // flag 已置位：再次调用不重做（删表后不会被重建）
+        // 标志已置位、开关开：不重做（表被删掉也不会重建），触发器仍对齐为切词版
         drop_fts(&pool);
-        migrate_fts_seg_rebuild_with(&pool, true).expect("second run");
-        assert_eq!(table_count(&pool, "memories_fts"), 0, "flag 已置位不得重做");
+        sync_fts_index_with(&pool, true).expect("on again");
+        assert_eq!(table_count(&pool, "memories_fts"), 0, "已是切词索引：不重做");
+        assert!(trigger_sql(&pool, "mem_ai").contains("mem_seg("));
+        // 开关关、标志已置位：按原文重建回去、清标志、旧版触发器
+        sync_fts_index_with(&pool, false).expect("off");
+        assert_eq!(table_count(&pool, "memories_fts"), 1, "关掉开关应重建回原文索引");
+        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 0, "标志随重建清除");
+        assert!(!trigger_sql(&pool, "mem_ai").contains("mem_seg("));
+        assert!(trigger_sql(&pool, "mem_au").contains("AFTER UPDATE ON memories"));
     }
 
     #[test]
@@ -2146,26 +2188,26 @@ mod tests {
         pool.get()
             .unwrap()
             .execute(
-                "INSERT INTO memories(id, namespace, content) VALUES('m-rb', 'ns-rb', '锅炉给水系统运行规程')",
+                "INSERT INTO memories(id, namespace, content) VALUES('m-rb', 'nsrb', '锅炉给水系统运行规程')",
                 [],
             )
             .expect("insert raw");
         let word = "\"给水\"";
         let match_sql = "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?1";
-        let before: i64 = pool
-            .get()
-            .unwrap()
+        let ns_sql = "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'namespace:nsrb'";
+        let conn = pool.get().unwrap();
+        let before: i64 = conn
             .query_row(match_sql, rusqlite::params![word], |r| r.get(0))
             .expect("match before");
         assert_eq!(before, 0, "重建前（原文索引）单个词命中不了");
-        // 开关注入为开的裸连接上执行同一份重建 SQL 与触发器安装
+        let ns_before: i64 = conn
+            .query_row(ns_sql, [], |r| r.get(0))
+            .expect("ns filter before");
+        assert_eq!(ns_before, 1, "旧版表的 namespace 列参与索引");
+        // 开关注入为开的连接：索引与触发器在同一事务里对齐
         let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
         fts5::register_sql_functions_with(&raw, true).expect("register enabled");
-        let tx = raw.unchecked_transaction().expect("tx");
-        rebuild_fts_seg_on(&tx).expect("rebuild");
-        install_fts_triggers_for(&tx, true).expect("triggers");
-        tx.commit().expect("commit");
-        let conn = pool.get().unwrap();
+        sync_fts_index_on(&raw, true).expect("sync on");
         let after: i64 = conn
             .query_row(match_sql, rusqlite::params![word], |r| r.get(0))
             .expect("match after");
@@ -2177,5 +2219,87 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
             .expect("memories");
         assert_eq!(docsize, total, "外部内容表的 docsize 行数应与 memories 一致");
+        let ns_after: i64 = conn
+            .query_row(ns_sql, [], |r| r.get(0))
+            .expect("ns filter after");
+        assert_eq!(ns_after, 0, "重建后 namespace 列应为 UNINDEXED");
+        // 只改 namespace（不触发 mem_au）→ 再改正文（触发 mem_au）→ 删除：索引完整性仍 ok
+        raw.execute("UPDATE memories SET namespace='nsrb2' WHERE id='m-rb'", [])
+            .expect("relabel");
+        raw.execute(
+            "UPDATE memories SET content='锅炉给水系统运行规程修订' WHERE id='m-rb'",
+            [],
+        )
+        .expect("content update after relabel");
+        raw.execute("DELETE FROM memories WHERE id='m-rb'", []).expect("delete");
+        raw.execute("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')", [])
+            .expect("integrity after namespace-only churn");
+    }
+
+    #[test]
+    fn toggling_switch_never_leaves_a_mixed_index() {
+        let (_dir, pool, db_path) = bootstrap("fts_switch_lifecycle");
+        let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
+        fts5::register_sql_functions_with(&raw, true).expect("register enabled");
+        let seg_of = |text: &str| -> String {
+            raw.query_row("SELECT mem_seg(?1)", rusqlite::params![text], |r| r.get(0))
+                .expect("mem_seg")
+        };
+        let s1 = seg_of("锅炉给水系统运行规程");
+        assert!(s1.split(' ').any(|t| t == "给水"), "夹具须切出「给水」: {s1}");
+        assert!(seg_of("锅炉给水系统运行规程修订").split(' ').any(|t| t == "修订"));
+        // 「再修订」被切成 再 + 修订：后面的更新与删除断言用「修订」这个已确认切得出的词
+        assert!(seg_of("锅炉给水系统运行规程再修订").split(' ').any(|t| t == "修订"));
+        let hits = |q: &str| -> i64 {
+            raw.query_row(
+                "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?1",
+                rusqlite::params![q],
+                |r| r.get(0),
+            )
+            .expect("match")
+        };
+        let ins = "INSERT INTO memories(id, namespace, content) VALUES(?1, 'nslc', '锅炉给水系统运行规程')";
+        let word = "\"给水\"";
+        // 原文索引（旧版触发器）：单词命中不了，与 0.4.x 一致
+        raw.execute(ins, ["a"]).expect("insert a");
+        assert_eq!(hits(word), 0);
+
+        // 开关开：整表切词；此后写入的行也是切词索引
+        sync_fts_index_on(&raw, true).expect("on");
+        assert_eq!(hits(word), 1);
+        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 1);
+        raw.execute(ins, ["b"]).expect("insert b");
+        assert_eq!(hits(word), 2);
+
+        // 开关关：整表回到原文索引、清标志；关着开关时的写入与修改按原文索引
+        sync_fts_index_on(&raw, false).expect("off");
+        assert_eq!(hits(word), 0, "关掉开关后不留切词索引的旧词");
+        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 0);
+        raw.execute(ins, ["c"]).expect("insert c");
+        raw.execute(
+            "UPDATE memories SET content='锅炉给水系统运行规程修订' WHERE id='a'",
+            [],
+        )
+        .expect("update while off");
+        assert_eq!(hits("\"修订\""), 0, "原文索引：单词命中不了");
+
+        // 重开开关：标志已清，重新整表切词（含关着开关时写入、修改过的行）
+        sync_fts_index_on(&raw, true).expect("on again");
+        assert_eq!(hits(word), 3, "重开开关后所有行都是切词索引");
+        assert_eq!(hits("\"修订\""), 1);
+        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 1);
+        // 关着开关期间写入的行，在切词触发器下改正文/删除不再报 database disk image is malformed
+        raw.execute(
+            "UPDATE memories SET content='锅炉给水系统运行规程再修订' WHERE id='c'",
+            [],
+        )
+        .expect("update the row written while the switch was off");
+        assert_eq!(hits("\"修订\""), 2, "更新后新词进了切词索引（a、c 两行）");
+        raw.execute("DELETE FROM memories WHERE id='c'", [])
+            .expect("delete the row written while the switch was off");
+        assert_eq!(hits(word), 2, "删除后旧词不残留");
+        assert_eq!(hits("\"修订\""), 1, "删除后这一行的词不残留（只剩 a）");
+        raw.execute("INSERT INTO memories_fts(memories_fts) VALUES('integrity-check')", [])
+            .expect("integrity");
     }
 }

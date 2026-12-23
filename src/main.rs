@@ -210,11 +210,9 @@ fn main() {
     storage::migrate_phasea_p1(&pool).expect("migration: phasea p1");
     // P0/P1: memory_relations CHECK 扩展 updates|extends|derives
     storage::migrate_memory_relation_types(&pool).expect("migration: relation types");
-    // FTS 同步触发器随 MEMORIA_FTS_TOKENIZE 对齐：开 → mem_seg 切词版（仅 content/tags
-    // 变化时重建）；关 → 旧版原样。每次启动幂等执行。
-    storage::sync_fts_triggers(&pool).expect("migration: fts sync triggers");
-    // FTS 索引侧切词的存量重建（仅 MEMORIA_FTS_TOKENIZE 打开时执行一次）
-    storage::migrate_fts_seg_rebuild(&pool).expect("migration: fts seg rebuild");
+    // 全文索引与同步触发器随 MEMORIA_FTS_TOKENIZE 对齐（一个事务）：开关开 → 切词版索引与
+    // 触发器（首次整体重建）；开关关 → 原文索引与旧版触发器（曾开过则整体重建回去）。
+    storage::sync_fts_index(&pool).expect("migration: fts index sync");
     // P2-2: 配额计数表（滥用防护，按 ns 限额）
     memoria_core::quota::init_quota_table(&pool).expect("init quota table");
     boot_stage("schema_migrations", "");
