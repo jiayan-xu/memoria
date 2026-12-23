@@ -30,6 +30,11 @@ fn parse_tokenize_flag(raw: Option<&str>) -> bool {
     }
 }
 
+/// 同形环境开关的统一读法（供其它模块复用）：未设 / 0 / false / off → 关。不缓存，由调用方缓存。
+pub(crate) fn env_flag_on(name: &str) -> bool {
+    parse_tokenize_flag(std::env::var(name).ok().as_deref())
+}
+
 /// FTS 索引侧切词：开关关 → 原样返回；开 → jieba 全部 token（含单字与标点，不过滤）空格连接。
 /// 与查询侧 `tokenize_for_fts` 有意不同：索引侧丢弃单字/标点会让查询词找不到索引 token，
 /// 故这里不过滤、不拆子 token，只做空格分隔。
