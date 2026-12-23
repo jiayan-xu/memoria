@@ -18,7 +18,8 @@ pub struct SignalResult {
 /// 阈值 `MEMORIA_KW_SHORT_CHARS`（默认 240，非正数按默认；章节目录块实测 139–201 字，
 /// 240 是把目录块清出第 1 位的最小档位——彩排 160 → 5 条、200 → 1 条、240 → 0 条）。
 /// FTS5 的 bm25() 长度归一参数固定（b=0.75），章节目录这类只列小节标题的短块在关键词通道占优；
-/// 打开后正文不足阈值的块，分数按「字符数 / 阈值」线性缩小（分数是负的，缩小即更靠后）。
+/// 打开后正文长度在「阈值一半」到「阈值」之间的块，分数按「字符数 / 阈值」线性缩小（分数是负的，
+/// 缩小即更靠后）；不足阈值一半的块按笔记对待、不降权（见 `penalize_short`）。
 fn short_penalty_chars() -> Option<u32> {
     static CFG: OnceLock<Option<u32>> = OnceLock::new();
     *CFG.get_or_init(|| {
@@ -35,17 +36,24 @@ fn short_penalty_chars() -> Option<u32> {
     })
 }
 
-/// 短块降权：正文不足 `threshold` 字符时，分数乘以「字符数 / 阈值」；否则原样。
+/// 短块降权：正文长度在「阈值一半」到「阈值」之间时，分数乘以「字符数 / 阈值」；达到阈值、或不足一半，原样。
+///
+/// 不足一半的块按笔记对待、不降权。个人记忆区里几十字的一条短笔记往往是最准的命中，按长度线性压到
+/// 接近 0 会把它埋掉（彩排实测：一条 42 字的笔记原始 bm25 排第 1，降权后排到第 171）；而要压的目录
+/// 指针块（只列小节标题的索引块）实测 113–387 字、中位 171，落在被降权的区间里。
+/// 空正文例外：没有可读内容的命中乘以 0（与降权前的行为一致）。
 fn penalize_short(score: f64, char_count: i64, threshold: Option<u32>) -> f64 {
     match threshold {
         None => score,
         Some(t) => {
-            let n = char_count.max(0) as f64;
-            let t = t as f64;
-            if n >= t {
+            let n = char_count.max(0);
+            let t = t as i64;
+            if n == 0 {
+                score * 0.0
+            } else if n < t / 2 || n >= t {
                 score
             } else {
-                score * (n / t)
+                score * (n as f64 / t as f64)
             }
         }
     }
@@ -270,28 +278,55 @@ mod tests {
         }
     }
 
+    /// 落在降权区间（阈值 200 的一半到阈值之间）的块：两个查询词各出现一次，与长块只差长度。
+    fn band_chunk(repeat: usize) -> String {
+        format!("给水 处理 {}", "运行 规程 ".repeat(repeat).trim_end())
+    }
+
     #[test]
     fn fts_only_hits_are_demoted_by_length() {
         let (_dir, pool) = bootstrap("kw_fts_demote");
-        let long = format!("给水 {}", "运行 规程 ".repeat(60).trim_end());
-        put(&pool, "m-short", "给水 处理");
+        let band = band_chunk(16);
+        assert!((100..200).contains(&band.chars().count()), "{}", band.chars().count());
+        let long = band_chunk(60);
+        put(&pool, "m-band", band);
         put(&pool, "m-long", long);
         // 查询词连写，正文里「给水 处理」带空格 → LIKE 匹配不到，只剩 FTS 通道
         let off = keyword_search_with(&pool, "给水处理", "ns", 10, None, false).expect("off");
         assert!(off.iter().all(|r| r.source == "fts5_keyword"), "{:?}", ids(&off));
-        assert_eq!(ids(&off), vec!["m-short", "m-long"], "关闭时按 bm25，短块在前");
+        assert_eq!(ids(&off), vec!["m-band", "m-long"], "关闭时按 bm25，较短的块在前");
         let on = keyword_search_with(&pool, "给水处理", "ns", 10, Some(200), true).expect("on");
-        assert_eq!(ids(&on), vec!["m-long", "m-short"], "打开后短块排后");
+        assert_eq!(ids(&on), vec!["m-long", "m-band"], "打开后区间内的短块排后");
         // score 为负、越靠前越负：长块保持原幅度，短块被缩小后更接近 0
         assert!(on[0].score < on[1].score, "on={:?}", on.iter().map(|r| r.score).collect::<Vec<_>>());
+        assert!((on[1].score - off[0].score * 0.505).abs() < 1e-9, "按「字符数 / 阈值」缩小");
+    }
+
+    #[test]
+    fn notes_shorter_than_half_threshold_are_not_demoted() {
+        let (_dir, pool) = bootstrap("kw_note_exempt");
+        let long = band_chunk(60);
+        put(&pool, "m-note", "给水 处理");
+        put(&pool, "m-long", long);
+        let off = keyword_search_with(&pool, "给水处理", "ns", 10, None, false).expect("off");
+        assert_eq!(ids(&off), vec!["m-note", "m-long"], "关闭时短笔记按 bm25 在前");
+        for t in [200u32, 240] {
+            let on = keyword_search_with(&pool, "给水处理", "ns", 10, Some(t), true).expect("on");
+            assert_eq!(ids(&on), vec!["m-note", "m-long"], "threshold={t}：不足阈值一半的笔记不降权");
+            assert_eq!(on[0].score, off[0].score, "threshold={t}：分数与关闭时一致");
+        }
     }
 
     #[test]
     fn penalty_boundary_and_zero_length() {
         assert_eq!(penalize_short(-20.0, 200, Some(200)), -20.0);
         assert_eq!(penalize_short(-20.0, 201, Some(200)), -20.0);
-        assert!((penalize_short(-20.0, 100, Some(200)) + 10.0).abs() < 1e-9);
-        assert_eq!(penalize_short(-20.0, 0, Some(200)), 0.0);
+        assert!((penalize_short(-20.0, 100, Some(200)) + 10.0).abs() < 1e-9, "一半：乘 0.5");
+        assert!((penalize_short(-20.0, 150, Some(200)) + 15.0).abs() < 1e-9);
+        assert_eq!(penalize_short(-20.0, 99, Some(200)), -20.0, "不足一半：笔记不降权");
+        assert_eq!(penalize_short(-20.0, 42, Some(240)), -20.0, "不足一半：笔记不降权");
+        assert_eq!(penalize_short(-20.0, 120, Some(240)), -10.0, "240 的一半：乘 0.5");
+        assert_eq!(penalize_short(-20.0, 0, Some(200)), 0.0, "空正文：乘 0");
         assert_eq!(penalize_short(-7.5, 10, None), -7.5, "关闭时原样");
     }
 
@@ -313,14 +348,17 @@ mod tests {
     #[test]
     fn fts_hits_are_penalized_too() {
         let (_dir, pool) = bootstrap("kw_short_fts");
-        // 查询不带 CJK → 不走 LIKE，只剩 FTS 通道；两条都含 token boiler
-        put(&pool, "m-ft-short", "boiler feed");
+        // 查询不带 CJK → 不走 LIKE，只剩 FTS 通道；两条都含 token boiler，短的落在降权区间（100–200 字符）
+        let band = format!("{}{}", "boiler feed pump ", "water pipe ".repeat(8));
+        let band = band.trim_end().to_string();
+        assert!((100..200).contains(&band.chars().count()), "{}", band.chars().count());
+        put(&pool, "m-ft-band", band);
         put(&pool, "m-ft-long", format!("boiler {}", "feedwater pump ".repeat(40).trim_end()));
         let off = keyword_search_with(&pool, "boiler", "ns", 10, None, false).expect("search off");
         assert_eq!(off[0].source, "fts5_keyword");
-        assert_eq!(ids(&off), vec!["m-ft-short", "m-ft-long"], "关闭时按 bm25，短块在前");
+        assert_eq!(ids(&off), vec!["m-ft-band", "m-ft-long"], "关闭时按 bm25，较短的块在前");
         let on = keyword_search_with(&pool, "boiler", "ns", 10, Some(200), true).expect("search on");
-        assert_eq!(ids(&on), vec!["m-ft-long", "m-ft-short"], "打开后短块排后");
+        assert_eq!(ids(&on), vec!["m-ft-long", "m-ft-band"], "打开后区间内的短块排后");
         assert!(on[1].score > on[0].score);
         assert!(on.iter().all(|r| r.source == "fts5_keyword"));
     }
