@@ -15,7 +15,8 @@ pub struct SignalResult {
 
 /// 关键词通道短块降权的阈值（字符数）；`None` = 关闭。
 /// 开关 `MEMORIA_KW_SHORT_PENALTY`（未设 / 0 / false / off → 关，默认关），
-/// 阈值 `MEMORIA_KW_SHORT_CHARS`（默认 200，非正数按默认）。
+/// 阈值 `MEMORIA_KW_SHORT_CHARS`（默认 240，非正数按默认；章节目录块实测 139–201 字，
+/// 240 是把目录块清出第 1 位的最小档位——彩排 160 → 5 条、200 → 1 条、240 → 0 条）。
 /// FTS5 的 bm25() 长度归一参数固定（b=0.75），章节目录这类只列小节标题的短块在关键词通道占优；
 /// 打开后正文不足阈值的块，分数按「字符数 / 阈值」线性缩小（分数是负的，缩小即更靠后）。
 fn short_penalty_chars() -> Option<u32> {
@@ -29,7 +30,7 @@ fn short_penalty_chars() -> Option<u32> {
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
                 .filter(|n| *n > 0)
-                .unwrap_or(200),
+                .unwrap_or(240),
         )
     })
 }
