@@ -253,6 +253,7 @@ pub fn init_core_tables(pool: &SqlitePool) -> Result<(), String> {
     migrate_consolidation_log(pool)?;
     migrate_memories_fts_tags(pool)?;
     migrate_fts_seg_triggers(pool)?;
+    migrate_fts_seg_rebuild(pool)?;
 
     Ok(())
 }
@@ -415,6 +416,76 @@ pub fn migrate_memories_fts_tags(pool: &SqlitePool) -> Result<(), String> {
     tx.commit()
         .map_err(|e| format!("commit memories_fts tags migration: {}", e))?;
     println!("[Memoria] Migration: rebuilt memories_fts with tags column + sync triggers");
+    Ok(())
+}
+
+const FTS_SEG_REBUILD_FLAG: &str = "fts_seg_index_v1";
+
+/// 在给定连接上按切词文本整体重建 `memories_fts`（连接须已注册 `mem_seg`）。
+/// 外部内容表本身只是索引，重建不丢业务数据；调用方负责事务、触发器与 flag。
+fn rebuild_fts_seg_on(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS mem_ai;
+         DROP TRIGGER IF EXISTS mem_ad;
+         DROP TRIGGER IF EXISTS mem_au;
+         DROP TABLE IF EXISTS memories_fts;
+         CREATE VIRTUAL TABLE memories_fts USING fts5(
+             content, tags, namespace,
+             content='memories',
+             content_rowid='rowid'
+         );
+         INSERT INTO memories_fts(rowid, content, tags, namespace)
+             SELECT rowid, mem_seg(content), tags, namespace FROM memories;",
+    )
+}
+
+/// FTS 索引侧切词的存量重建（S3）：仅当 `MEMORIA_FTS_TOKENIZE` 打开且 flag 未置位时，
+/// 按切词文本整体重建 `memories_fts`。开关为关且 flag 未置位 → 什么都不做（日后第一次
+/// 打开开关时在这里重建一次）。只重建全文索引，不动 memories 与向量索引。
+pub fn migrate_fts_seg_rebuild(pool: &SqlitePool) -> Result<(), String> {
+    migrate_fts_seg_rebuild_with(pool, crate::storage::fts5::fts_tokenize_enabled())
+}
+
+/// 可注入开关的重建实现（单测用：进程级开关默认关且有缓存，无法在测试里切换）。
+pub(crate) fn migrate_fts_seg_rebuild_with(pool: &SqlitePool, enabled: bool) -> Result<(), String> {
+    if !enabled {
+        return Ok(());
+    }
+    let conn = pool.get().map_err(|e| format!("pool get: {}", e))?;
+    let done: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM migration_flags WHERE flag = ?1",
+            rusqlite::params![FTS_SEG_REBUILD_FLAG],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if done > 0 {
+        return Ok(());
+    }
+    drop(conn);
+
+    let started = std::time::Instant::now();
+    let conn = pool.get().map_err(|e| format!("pool get: {}", e))?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("begin fts seg rebuild: {}", e))?;
+    rebuild_fts_seg_on(&tx).map_err(|e| format!("rebuild memories_fts segmented: {}", e))?;
+    install_fts_seg_triggers(&tx)?;
+    let rows: i64 = tx
+        .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+        .unwrap_or(0);
+    tx.execute(
+        "INSERT OR IGNORE INTO migration_flags (flag) VALUES (?1)",
+        rusqlite::params![FTS_SEG_REBUILD_FLAG],
+    )
+    .map_err(|e| format!("set fts seg rebuild flag: {}", e))?;
+    tx.commit()
+        .map_err(|e| format!("commit fts seg rebuild: {}", e))?;
+    println!(
+        "[Memoria] Migration: rebuilt memories_fts with segmented tokens ({} rows, {} ms)",
+        rows,
+        started.elapsed().as_millis()
+    );
     Ok(())
 }
 
@@ -1948,5 +2019,87 @@ mod tests {
             )
             .expect("match id");
         assert_eq!(hit_id, "m-seg");
+    }
+
+    fn table_count(pool: &SqlitePool, name: &str) -> i64 {
+        pool.get()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                rusqlite::params![name],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn drop_fts(pool: &SqlitePool) {
+        pool.get()
+            .unwrap()
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS mem_ai;
+                 DROP TRIGGER IF EXISTS mem_ad;
+                 DROP TRIGGER IF EXISTS mem_au;
+                 DROP TABLE IF EXISTS memories_fts;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn rebuild_gated_by_switch_and_flag() {
+        let (_dir, pool, _db) = bootstrap("fts_seg_rebuild_gate");
+        // 开关关：不重建、不打 flag
+        drop_fts(&pool);
+        migrate_fts_seg_rebuild_with(&pool, false).expect("switch off");
+        assert_eq!(table_count(&pool, "memories_fts"), 0, "开关关不得重建");
+        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 0, "开关关不得打 flag");
+        // 开关开：重建并打 flag
+        migrate_fts_seg_rebuild_with(&pool, true).expect("switch on");
+        assert_eq!(table_count(&pool, "memories_fts"), 1, "开关开应重建");
+        assert_eq!(flag_count(&pool, FTS_SEG_REBUILD_FLAG), 1);
+        assert!(trigger_sql(&pool, "mem_ai").contains("mem_seg(new.content)"));
+        // flag 已置位：再次调用不重做（删表后不会被重建）
+        drop_fts(&pool);
+        migrate_fts_seg_rebuild_with(&pool, true).expect("second run");
+        assert_eq!(table_count(&pool, "memories_fts"), 0, "flag 已置位不得重做");
+    }
+
+    #[test]
+    fn rebuild_indexes_running_chinese_as_words() {
+        let (_dir, pool, db_path) = bootstrap("fts_seg_rebuild_seg");
+        // 池连接按进程级开关（关）索引原文：一整段中文算一个 token，单词命中不了
+        pool.get()
+            .unwrap()
+            .execute(
+                "INSERT INTO memories(id, namespace, content) VALUES('m-rb', 'ns-rb', '锅炉给水系统运行规程')",
+                [],
+            )
+            .expect("insert raw");
+        let word = "\"给水\"";
+        let match_sql = "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH ?1";
+        let before: i64 = pool
+            .get()
+            .unwrap()
+            .query_row(match_sql, rusqlite::params![word], |r| r.get(0))
+            .expect("match before");
+        assert_eq!(before, 0, "重建前（原文索引）单个词命中不了");
+        // 开关注入为开的裸连接上执行同一份重建 SQL 与触发器安装
+        let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
+        fts5::register_sql_functions_with(&raw, true).expect("register enabled");
+        let tx = raw.unchecked_transaction().expect("tx");
+        rebuild_fts_seg_on(&tx).expect("rebuild");
+        install_fts_seg_triggers(&tx).expect("triggers");
+        tx.commit().expect("commit");
+        let conn = pool.get().unwrap();
+        let after: i64 = conn
+            .query_row(match_sql, rusqlite::params![word], |r| r.get(0))
+            .expect("match after");
+        assert_eq!(after, 1, "重建后单个词应命中");
+        let docsize: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories_fts_docsize", [], |r| r.get(0))
+            .expect("docsize");
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))
+            .expect("memories");
+        assert_eq!(docsize, total, "外部内容表的 docsize 行数应与 memories 一致");
     }
 }
