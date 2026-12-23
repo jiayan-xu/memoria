@@ -1,5 +1,45 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-23 — v0.5.0：全文索引侧切词 + 关键词通道短块降权（两个开关，默认关）
+
+### 全文索引侧切词（`MEMORIA_FTS_TOKENIZE`）
+- 问题：`memories_fts` 索引原文，一段连续中文算一个 token，查询侧 jieba 切出的词匹配不上，
+  中文关键词只能靠 24 字以内的 LIKE 兜底。
+- 修复：新增 SQLite 标量函数 `mem_seg`（`src/storage/fts5.rs`），三个同步触发器改为索引
+  `mem_seg(content)`。`mem_seg` 是唯一注册入口，在连接池的连接初始化与所有非池连接
+  （`backup` / `ontology`）处注册。
+- `mem_au` 收敛为 `AFTER UPDATE OF content, tags`：只改 namespace / confirm_status / importance
+  的更新不再重建索引，外部直写连接（如主备同步的改标签）无需注册该函数。
+- 存量：`migrate_fts_seg_rebuild`（flag `fts_seg_index_v1`）仅当开关打开且 flag 未置位时，按切词
+  文本整体重建 `memories_fts`；开关为关时不动，日后第一次打开开关时重建一次。触发器改写由
+  `migrate_fts_seg_triggers`（flag `fts_seg_triggers_v1`）完成，建表与迁移共用同一份 SQL 文本。
+- 回滚须知：回退到不含 `mem_seg` 的旧二进制前，须先 DROP 三个触发器并按旧定义重建
+  （写 `new.content` 原文、`mem_au` 为 `AFTER UPDATE`），否则旧二进制写入时报
+  `no such function: mem_seg`。已切词的索引对旧查询写法仍然可用，不必回退数据。
+- 测试：`src/storage/sqlite.rs`（触发器文本、裸连接只改 namespace 成功、迁移幂等、重建门槛、
+  重建后单词可命中）。
+
+### 关键词通道短块降权（`MEMORIA_KW_SHORT_PENALTY`；阈值 `MEMORIA_KW_SHORT_CHARS`，默认 200）
+- 问题：FTS5 `bm25()` 的长度归一参数固定（b=0.75），只列小节标题的章节目录块在关键词通道占优。
+- 修复：`src/search/keyword.rs` 打开后，正文不足阈值的结果，分数按「字符数 / 阈值」线性缩小
+  （分数是负的，缩小即更靠后）；LIKE 兜底与 FTS 命中同样处理，并按调整分稳定重排。
+  关闭时顺序与分数与原来完全一致。
+- 测试：`src/search/keyword.rs`。
+
+### 升级须知
+- 两个开关默认关，行为与 0.4.0 一致。
+- 打开 `MEMORIA_FTS_TOKENIZE` 后的首次启动会整体重建全文索引，日志行
+  `rebuilt memories_fts with segmented tokens (<行数> rows, <毫秒> ms)`；向量索引不受影响。
+
+### 本版本一并收入（v0.4.0 以来合并的 PR #19–#45）
+- 检索守护：tags 入 `memories_fts` 与分层双口径（#38）、文档头剥离（#42）、JSON-RPC 错误上抛（#45）。
+- 命名空间与安全：命名空间政策与契约（#20）、写策略加固与读路径仅子级下沉（#39）、
+  `memory_graph_query` 原生 ns-scoped 实现、封存前缀语义与 `a2a_send` 过写闸（#40）、
+  `register_user` ns_override 越权修复（#41）。
+- 文档与入库：标题分块（#21）、表格分块 HyPE 门控（#22）、文档入库 embedding 修复（#28）等。
+- 启动与运维：探活超时与启动分阶段计时（#43）、密钥外置与备份（#30）、业务时间线改本地时间（#35）。
+- 工具：`memoria_connect.py` 接入四件套（#36 / #37）、评测样例合成化（#44）。
+
 ## 2026-10-30 — 修复关键词@5 假回归：tags 入 memories_fts + 守护分层/双口径
 
 ### 缺陷
