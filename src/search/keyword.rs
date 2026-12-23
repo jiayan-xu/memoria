@@ -50,6 +50,18 @@ fn penalize_short(score: f64, char_count: i64, threshold: Option<u32>) -> f64 {
     }
 }
 
+/// LIKE 精确命中的幅度（取负即 score）。索引切词打开后 BM25 的量级整体抬高（本库实测
+/// 24–38，原文索引时约 16–20），固定 -20 会被泛化召回的 FTS 命中压过——查询整句能在正文里
+/// 原样找到是最强证据，应排在关键词通道最前。切词打开时取「本批 FTS 最高幅度 + 1」（不低于 20），
+/// 使精确命中在 kw_n 归一化里仍是满分；切词关闭时保持原值 -20，行为与 0.4.x 一致。
+fn like_magnitude(fts_top: f64, segmented: bool) -> f64 {
+    if segmented {
+        (fts_top + 1.0).max(20.0)
+    } else {
+        20.0
+    }
+}
+
 /// Keyword signal: search all FTS5 tables and return ranked results.
 pub fn keyword_search(
     pool: &SqlitePool,
@@ -57,21 +69,32 @@ pub fn keyword_search(
     namespace: &str,
     limit: u32,
 ) -> Result<Vec<SignalResult>, String> {
-    keyword_search_with(pool, query, namespace, limit, short_penalty_chars())
+    keyword_search_with(
+        pool,
+        query,
+        namespace,
+        limit,
+        short_penalty_chars(),
+        fts5::fts_tokenize_enabled(),
+    )
 }
 
-/// 可注入短块降权阈值的实现（单测用：开关是进程级缓存，测试里切不了）。
+/// 可注入短块降权阈值与「索引是否切词」的实现（单测用：两者都是进程级缓存，测试里切不了）。
+/// 返回顺序恒为 LIKE 精确命中在前（按 rowid），FTS 命中在后；短块降权只作用于 FTS 命中
+/// （精确子串匹配不因块短而减分），打开时 FTS 命中按调整分重排，关闭时保持 rank 原顺序。
 pub(crate) fn keyword_search_with(
     pool: &SqlitePool,
     query: &str,
     namespace: &str,
     limit: u32,
     short: Option<u32>,
+    segmented: bool,
 ) -> Result<Vec<SignalResult>, String> {
     let conn = pool.get().map_err(|e| format!("pool: {}", e))?;
     let tokens = fts5::tokenize_for_fts(query);
 
     let mut results = Vec::new();
+    let mut like_rows: Vec<SignalResult> = Vec::new();
     let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     // LIKE 兜底（2026-08-01 召回率根因修复）：
@@ -105,28 +128,21 @@ pub(crate) fn keyword_search_with(
         if let Ok(mut stmt) = conn.prepare(like_sql) {
             if let Ok(rows) =
                 stmt.query_map(rusqlite::params![like_pattern, namespace, limit], |row| {
-                    let content: String = row.get(2)?;
-                    // score 必须为强负值：rrf.rs 对 keyword 通道取 mag = -score 作为
-                    // BM25 幅度（FTS5 rank 本身为负）。若给正数（如 0.5）则 mag=-0.5，
-                    // two_stage_rerank 的 kw_n 归一化后为负，反而惩罚精确命中的目标。
-                    // -20 高于库内典型 FTS BM25 幅度（约 -16 左右），使 LIKE 精确命中
-                    // 在 kw_n 归一化中接近满分（2026-08-01 召回率修复）。
-                    let score = penalize_short(
-                        -20.0,
-                        content.chars().count() as i64,
-                        short,
-                    );
+                    // score 先占位，收尾时按本批 FTS 最高幅度统一定值（见 like_magnitude）。
+                    // 必须为强负值：rrf.rs 对 keyword 通道取 mag = -score 作为 BM25 幅度
+                    // （FTS5 rank 本身为负）。若给正数（如 0.5）则 mag=-0.5，two_stage_rerank
+                    // 的 kw_n 归一化后为负，反而惩罚精确命中的目标（2026-08-01 召回率修复）。
                     Ok(SignalResult {
                         memory_id: row.get::<_, String>(1)?,
-                        content,
-                        score,
+                        content: row.get(2)?,
+                        score: -20.0,
                         source: "like_fallback".to_string(),
                     })
                 })
             {
                 for row in rows.flatten() {
                     if seen_ids.insert(row.memory_id.clone()) {
-                        results.push(row);
+                        like_rows.push(row);
                     }
                 }
             }
@@ -134,7 +150,14 @@ pub(crate) fn keyword_search_with(
     }
 
     if tokens.is_empty() {
-        return Ok(results);
+        let mag = like_magnitude(0.0, segmented);
+        return Ok(like_rows
+            .into_iter()
+            .map(|mut r| {
+                r.score = -mag;
+                r
+            })
+            .collect());
     }
 
     // FTS5 主召回：jieba 切词 + 代码符号拆子 token（对齐索引拆存），OR 宽召回。
@@ -146,6 +169,7 @@ pub(crate) fn keyword_search_with(
         WHERE memories_fts MATCH ? AND m.namespace = ?
         ORDER BY f.rank
         LIMIT ?";
+    let mut fts_rows: Vec<SignalResult> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(mem_sql) {
         if let Ok(rows) = stmt.query_map(rusqlite::params![tokens, namespace, limit], |row| {
             let rank: f64 = row.get(3)?;
@@ -159,21 +183,28 @@ pub(crate) fn keyword_search_with(
         }) {
             for row in rows.flatten() {
                 if seen_ids.insert(row.memory_id.clone()) {
-                    results.push(row);
+                    fts_rows.push(row);
                 }
             }
         }
     }
 
-    // 短块降权打开时按调整分重排（稳定排序：同分保持 LIKE 优先、FTS 按 rank 的原顺序）；
-    // 关闭时保持原顺序不变。
+    // 短块降权打开时 FTS 命中按调整分重排（稳定排序：同分保持 rank 原顺序）；关闭时不变。
     if short.is_some() {
-        results.sort_by(|a, b| {
+        fts_rows.sort_by(|a, b| {
             a.score
                 .partial_cmp(&b.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
     }
+
+    let fts_top = fts_rows.iter().map(|r| -r.score).fold(0.0f64, f64::max);
+    let mag = like_magnitude(fts_top, segmented);
+    results.extend(like_rows.into_iter().map(|mut r| {
+        r.score = -mag;
+        r
+    }));
+    results.extend(fts_rows);
 
     Ok(results)
 }
@@ -192,22 +223,14 @@ mod tests {
         (dir, pool)
     }
 
-    /// 一短一长两条，都含「给水」；短块先插入（rowid 小），关闭降权时它排在前。
-    fn seed(pool: &SqlitePool) -> (String, String) {
-        let short = "给水 处理".to_string();
-        let long = format!("给水 {}", "运行 规程 ".repeat(60).trim_end());
-        let conn = pool.get().unwrap();
-        conn.execute(
-            "INSERT INTO memories(id, namespace, content) VALUES('m-short', 'ns', ?1)",
-            rusqlite::params![short],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO memories(id, namespace, content) VALUES('m-long', 'ns', ?1)",
-            rusqlite::params![long],
-        )
-        .unwrap();
-        (short, long)
+    fn put(pool: &SqlitePool, id: &str, content: impl AsRef<str>) {
+        pool.get()
+            .unwrap()
+            .execute(
+                "INSERT INTO memories(id, namespace, content) VALUES(?1, 'ns', ?2)",
+                rusqlite::params![id, content.as_ref()],
+            )
+            .unwrap();
     }
 
     fn ids(results: &[SignalResult]) -> Vec<&str> {
@@ -215,27 +238,51 @@ mod tests {
     }
 
     #[test]
-    fn penalty_off_keeps_legacy_order_and_scores() {
-        let (_dir, pool) = bootstrap("kw_short_off");
-        let (short, long) = seed(&pool);
-        let rs = keyword_search_with(&pool, "给水", "ns", 10, None).expect("search");
-        assert_eq!(ids(&rs), vec!["m-short", "m-long"]);
-        assert!(rs.iter().all(|r| r.score == -20.0));
-        assert_eq!(rs[0].content, short);
-        assert_eq!(rs[1].content, long);
+    fn like_magnitude_follows_segmentation_switch() {
+        assert_eq!(like_magnitude(24.2, true), 25.2, "切词开：压过本批 FTS 最高分");
+        assert_eq!(like_magnitude(10.0, true), 20.0, "切词开但不低于原值");
+        assert_eq!(like_magnitude(38.1, false), 20.0, "切词关：保持 0.4.x 的 -20");
     }
 
     #[test]
-    fn penalty_on_demotes_short_chunk_by_length() {
-        let (_dir, pool) = bootstrap("kw_short_on");
-        let (short, _) = seed(&pool);
-        let rs = keyword_search_with(&pool, "给水", "ns", 10, Some(200)).expect("search");
-        // 短块 5 字 → 系数 0.025 → -0.5；长块 ≥ 200 字 → 不变 -20，排到前面
-        assert_eq!(ids(&rs), vec!["m-long", "m-short"]);
-        assert_eq!(rs[0].score, -20.0);
-        let expected = -20.0 * (short.chars().count() as f64) / 200.0;
-        assert!((rs[1].score - expected).abs() < 1e-9, "got {}", rs[1].score);
-        assert!(rs[1].score > rs[0].score, "短块调整后应更靠后");
+    fn penalty_off_keeps_legacy_order_and_scores() {
+        let (_dir, pool) = bootstrap("kw_short_off");
+        put(&pool, "m-short", "给水 处理");
+        put(&pool, "m-long", format!("给水 {}", "运行 规程 ".repeat(60).trim_end()));
+        // 两条都含「给水」→ 都是 LIKE 精确命中，按 rowid 在前；FTS 重复命中不重复计入
+        let rs = keyword_search_with(&pool, "给水", "ns", 10, None, false).expect("search");
+        assert_eq!(ids(&rs), vec!["m-short", "m-long"]);
+        assert!(rs.iter().all(|r| r.score == -20.0));
+        assert!(rs.iter().all(|r| r.source == "like_fallback"));
+    }
+
+    #[test]
+    fn like_hits_are_exempt_from_penalty_and_stay_first() {
+        let (_dir, pool) = bootstrap("kw_like_exempt");
+        put(&pool, "m-short", "给水 处理");
+        put(&pool, "m-long", format!("给水 {}", "运行 规程 ".repeat(60).trim_end()));
+        for segmented in [false, true] {
+            let rs = keyword_search_with(&pool, "给水", "ns", 10, Some(200), segmented).expect("search");
+            // 短的精确命中不被降权：仍是 -20、仍排最前
+            assert_eq!(ids(&rs), vec!["m-short", "m-long"], "segmented={segmented}");
+            assert_eq!(rs[0].score, -20.0, "segmented={segmented}");
+        }
+    }
+
+    #[test]
+    fn fts_only_hits_are_demoted_by_length() {
+        let (_dir, pool) = bootstrap("kw_fts_demote");
+        let long = format!("给水 {}", "运行 规程 ".repeat(60).trim_end());
+        put(&pool, "m-short", "给水 处理");
+        put(&pool, "m-long", long);
+        // 查询词连写，正文里「给水 处理」带空格 → LIKE 匹配不到，只剩 FTS 通道
+        let off = keyword_search_with(&pool, "给水处理", "ns", 10, None, false).expect("off");
+        assert!(off.iter().all(|r| r.source == "fts5_keyword"), "{:?}", ids(&off));
+        assert_eq!(ids(&off), vec!["m-short", "m-long"], "关闭时按 bm25，短块在前");
+        let on = keyword_search_with(&pool, "给水处理", "ns", 10, Some(200), true).expect("on");
+        assert_eq!(ids(&on), vec!["m-long", "m-short"], "打开后短块排后");
+        // score 为负、越靠前越负：长块保持原幅度，短块被缩小后更接近 0
+        assert!(on[0].score < on[1].score, "on={:?}", on.iter().map(|r| r.score).collect::<Vec<_>>());
     }
 
     #[test]
@@ -248,24 +295,30 @@ mod tests {
     }
 
     #[test]
+    fn like_hit_outranks_fts_hits_and_is_not_penalized() {
+        let (_dir, pool) = bootstrap("kw_like_top");
+        // 三条都含 token「给水」；LIKE 模式「给水 给水」也都匹配，但 limit=1 只取第一条做精确命中
+        put(&pool, "m-1", "给水 给水");
+        put(&pool, "m-2", format!("给水 给水 {}", "运行 规程 ".repeat(60).trim_end()));
+        put(&pool, "m-3", format!("给水 给水 {}", "事故 处理 ".repeat(60).trim_end()));
+        let rs = keyword_search_with(&pool, "给水 给水", "ns", 1, Some(200), true).expect("search");
+        assert_eq!(rs[0].source, "like_fallback");
+        assert_eq!(rs[0].memory_id, "m-1");
+        assert_eq!(rs[0].score, -20.0, "短块降权不作用于精确命中；本批 FTS 幅度不足 20 → 取 20");
+        assert!(rs[1..].iter().all(|r| r.source == "fts5_keyword"));
+        assert!(rs[1..].iter().all(|r| r.score > rs[0].score), "精确命中幅度最大");
+    }
+
+    #[test]
     fn fts_hits_are_penalized_too() {
         let (_dir, pool) = bootstrap("kw_short_fts");
         // 查询不带 CJK → 不走 LIKE，只剩 FTS 通道；两条都含 token boiler
-        let conn = pool.get().unwrap();
-        conn.execute(
-            "INSERT INTO memories(id, namespace, content) VALUES('m-ft-short', 'ns', 'boiler feed')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO memories(id, namespace, content) VALUES('m-ft-long', 'ns', ?1)",
-            rusqlite::params![format!("boiler {}", "feedwater pump ".repeat(40).trim_end())],
-        )
-        .unwrap();
-        let off = keyword_search_with(&pool, "boiler", "ns", 10, None).expect("search off");
+        put(&pool, "m-ft-short", "boiler feed");
+        put(&pool, "m-ft-long", format!("boiler {}", "feedwater pump ".repeat(40).trim_end()));
+        let off = keyword_search_with(&pool, "boiler", "ns", 10, None, false).expect("search off");
         assert_eq!(off[0].source, "fts5_keyword");
         assert_eq!(ids(&off), vec!["m-ft-short", "m-ft-long"], "关闭时按 bm25，短块在前");
-        let on = keyword_search_with(&pool, "boiler", "ns", 10, Some(200)).expect("search on");
+        let on = keyword_search_with(&pool, "boiler", "ns", 10, Some(200), true).expect("search on");
         assert_eq!(ids(&on), vec!["m-ft-long", "m-ft-short"], "打开后短块排后");
         assert!(on[1].score > on[0].score);
         assert!(on.iter().all(|r| r.source == "fts5_keyword"));
