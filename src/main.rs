@@ -210,6 +210,8 @@ fn main() {
     storage::migrate_phasea_p1(&pool).expect("migration: phasea p1");
     // P0/P1: memory_relations CHECK 扩展 updates|extends|derives
     storage::migrate_memory_relation_types(&pool).expect("migration: relation types");
+    // FTS 同步触发器（mem_seg 索引切词 + 仅 content/tags 变化时重建，一次性）
+    storage::migrate_fts_seg_triggers(&pool).expect("migration: fts seg triggers");
     // P2-2: 配额计数表（滥用防护，按 ns 限额）
     memoria_core::quota::init_quota_table(&pool).expect("init quota table");
     boot_stage("schema_migrations", "");
