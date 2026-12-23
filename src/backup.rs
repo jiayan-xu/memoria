@@ -58,6 +58,8 @@ fn sha256_file(path: &str) -> Result<String, String> {
 fn vacuum_into(src: &str, dst: &str) -> Result<(), String> {
     let conn =
         rusqlite::Connection::open(src).map_err(|e| format!("open source {}: {}", src, e))?;
+    crate::storage::fts5::register_sql_functions(&conn)
+        .map_err(|e| format!("register sql functions {}: {}", src, e))?;
     let sql = format!("VACUUM INTO '{}'", escape_sql_path(dst));
     conn.execute_batch(&sql)
         .map_err(|e| format!("VACUUM INTO {}: {}", dst, e))?;
@@ -675,6 +677,9 @@ fn check_integrity(db_path: &str) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
+    if crate::storage::fts5::register_sql_functions(&conn).is_err() {
+        return false;
+    }
     let result: Result<String, _> = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0));
     result.map(|s| s == "ok").unwrap_or(false)
 }

@@ -2145,6 +2145,7 @@ _:b0 <http://example.org/supersedes> :docA .
         // #6（第8轮 bug/low）：blank node 端点（`_:b0` / `[ ... ]`）是 document-scoped、
         // 非全局唯一，写回会坍缩成同一实体污染全局 entities 表。write_back_edges 应过滤。
         let conn = rusqlite::Connection::open_in_memory().expect("in-memory conn");
+        crate::storage::fts5::register_sql_functions(&conn).expect("register sql functions");
         // 建 entity_edges 所需的最小表结构（与 storage/sqlite.rs 对齐）
         conn.execute_batch(
             "CREATE TABLE entities(
