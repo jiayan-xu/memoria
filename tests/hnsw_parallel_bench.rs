@@ -118,6 +118,7 @@ fn bench_parallel_insert_vs_sequential() {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .expect("以只读方式打开数据库失败");
+    memoria_core::storage::fts5::register_sql_functions(&conn).expect("register sql functions");
 
     // 顺序与生产 rebuild_from_table 一致：SELECT id, vector FROM memory_vectors ORDER BY id
     let mut stmt = conn

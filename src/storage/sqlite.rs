@@ -12,7 +12,9 @@ pub type SqlitePool = Pool<SqliteConnectionManager>;
 /// Create a new SQLite connection pool.
 /// Opens the DB at `db_path` with WAL mode + foreign keys + busy timeout.
 pub fn create_pool(db_path: &str, pool_size: u32) -> Result<SqlitePool, String> {
-    let manager = SqliteConnectionManager::file(db_path);
+    // 每条新连接注册 mem_seg（FTS 触发器索引切词用；见 storage::fts5::register_sql_functions）
+    let manager = SqliteConnectionManager::file(db_path)
+        .with_init(|c| crate::storage::fts5::register_sql_functions(c));
     Pool::builder()
         .max_size(pool_size)
         .max_lifetime(Some(Duration::from_secs(3600)))

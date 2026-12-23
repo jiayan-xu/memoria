@@ -12,6 +12,62 @@ fn jieba() -> &'static Jieba {
     JIEBA.get_or_init(|| Jieba::new())
 }
 
+/// FTS 索引侧切词开关（`MEMORIA_FTS_TOKENIZE`）：未设 / 0 / false / off → 关（默认关）。
+/// 结果进程内缓存：触发器与迁移都会读，热路径不必每次写都查环境。
+pub fn fts_tokenize_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| parse_tokenize_flag(std::env::var("MEMORIA_FTS_TOKENIZE").ok().as_deref()))
+}
+
+fn parse_tokenize_flag(raw: Option<&str>) -> bool {
+    match raw {
+        Some(v) => {
+            let t = v.trim().to_ascii_lowercase();
+            !(t.is_empty() || t == "0" || t == "false" || t == "off")
+        }
+        None => false,
+    }
+}
+
+/// FTS 索引侧切词：开关关 → 原样返回；开 → jieba 全部 token（含单字与标点，不过滤）空格连接。
+/// 与查询侧 `tokenize_for_fts` 有意不同：索引侧丢弃单字/标点会让查询词找不到索引 token，
+/// 故这里不过滤、不拆子 token，只做空格分隔。
+pub fn index_text(text: &str) -> String {
+    index_text_with(fts_tokenize_enabled(), text)
+}
+
+fn index_text_with(enabled: bool, text: &str) -> String {
+    if !enabled {
+        return text.to_string();
+    }
+    jieba().cut(text, true).join(" ")
+}
+
+/// 注册 SQLite 标量函数 `mem_seg(TEXT) -> TEXT`（入参 NULL 返回 NULL，否则 `index_text`）。
+/// 这是唯一注册入口：r2d2 连接池在 `create_pool` 的 with_init 里调用，所有不走池的
+/// `Connection::open` 也须在打开后调用。
+pub fn register_sql_functions(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    register_sql_functions_with(conn, fts_tokenize_enabled())
+}
+
+/// 可注入开关的注册实现（单测用：不改进程级环境变量即可分别验证开/关两种索引行为）。
+pub(crate) fn register_sql_functions_with(
+    conn: &rusqlite::Connection,
+    enabled: bool,
+) -> rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "mem_seg",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| {
+            let text: Option<String> = ctx.get(0)?;
+            Ok(text.map(|t| index_text_with(enabled, &t)))
+        },
+    )
+}
+
 /// Tokenize Chinese text with jieba, returning space-separated tokens.
 /// Always uses jieba (handles mixed Chinese/English correctly).
 pub fn tokenize(text: &str) -> String {
@@ -126,4 +182,63 @@ pub fn tokenize_for_fts(text: &str) -> String {
         }
     }
     out.join(" OR ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_flag_parsing_defaults_off() {
+        assert!(!parse_tokenize_flag(None));
+        assert!(!parse_tokenize_flag(Some("0")));
+        assert!(!parse_tokenize_flag(Some("false")));
+        assert!(!parse_tokenize_flag(Some(" OFF ")));
+        assert!(!parse_tokenize_flag(Some("")));
+        assert!(parse_tokenize_flag(Some("1")));
+        assert!(parse_tokenize_flag(Some("true")));
+        assert!(parse_tokenize_flag(Some("on")));
+    }
+
+    #[test]
+    fn index_text_is_identity_when_disabled() {
+        let s = "水冷壁管损坏应急处置";
+        assert_eq!(index_text_with(false, s), s);
+    }
+
+    #[test]
+    fn index_text_segments_when_enabled() {
+        let s = "水冷壁管损坏应急处置";
+        let out = index_text_with(true, s);
+        assert_ne!(out, s, "开关开应被切词");
+        assert!(out.contains(' '), "连续中文应被空格切开: {out}");
+        // 不过滤：所有 token 拼回原文与原文逐字一致
+        let joined: String = out.split(' ').collect();
+        assert_eq!(joined, s);
+        // 单字保留
+        assert_eq!(index_text_with(true, "的"), "的");
+        assert_eq!(index_text_with(true, ""), "");
+    }
+
+    #[test]
+    fn mem_seg_sql_function_passes_null_and_text() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory conn");
+        register_sql_functions_with(&conn, false).expect("register off");
+        let same: Option<String> = conn
+            .query_row("SELECT mem_seg('连续中文')", [], |r| r.get(0))
+            .expect("mem_seg off");
+        assert_eq!(same.as_deref(), Some("连续中文"));
+        let null: Option<String> = conn
+            .query_row("SELECT mem_seg(NULL)", [], |r| r.get(0))
+            .expect("mem_seg null");
+        assert_eq!(null, None);
+
+        let conn2 = rusqlite::Connection::open_in_memory().expect("in-memory conn");
+        register_sql_functions_with(&conn2, true).expect("register on");
+        let seg: String = conn2
+            .query_row("SELECT mem_seg('水冷壁管损坏')", [], |r| r.get(0))
+            .expect("mem_seg on");
+        assert!(seg.contains(' '), "开关开应切词: {seg}");
+        assert_eq!(seg.replace(' ', ""), "水冷壁管损坏");
+    }
 }
