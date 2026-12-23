@@ -50,7 +50,7 @@ fn penalize_short(score: f64, char_count: i64, threshold: Option<u32>) -> f64 {
             let t = t as i64;
             if n == 0 {
                 score * 0.0
-            } else if n < t / 2 || n >= t {
+            } else if n.saturating_mul(2) < t || n >= t {
                 score
             } else {
                 score * (n as f64 / t as f64)
@@ -171,6 +171,14 @@ pub(crate) fn keyword_search_with(
 
     // FTS5 主召回：jieba 切词 + 代码符号拆子 token（对齐索引拆存），OR 宽召回。
     // 实测：对「自然语言 + 代码符号」类 query，拆词后 ground truth 召回 rank 1~11（6/7 进 top-10）。
+    //
+    // 短块降权打开时先把候选取宽到 3 倍再重排：降权只把分数往小调，若按原始 bm25 截到 limit
+    // 再重排，原始名次在 limit 之外、降权后本该靠前的块就被截掉了（前排被目录块占满时正是这种情形）。
+    let fetch: u32 = if short.is_some() {
+        limit.saturating_mul(3).min(600).max(limit)
+    } else {
+        limit
+    };
     let mem_sql = "
         SELECT m.rowid, m.id, m.content, f.rank, length(m.content)
         FROM memories_fts f
@@ -180,7 +188,7 @@ pub(crate) fn keyword_search_with(
         LIMIT ?";
     let mut fts_rows: Vec<SignalResult> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(mem_sql) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![tokens, namespace, limit], |row| {
+        if let Ok(rows) = stmt.query_map(rusqlite::params![tokens, namespace, fetch], |row| {
             let rank: f64 = row.get(3)?;
             let char_count: i64 = row.get(4)?;
             Ok(SignalResult {
@@ -198,13 +206,15 @@ pub(crate) fn keyword_search_with(
         }
     }
 
-    // 短块降权打开时 FTS 命中按调整分重排（稳定排序：同分保持 rank 原顺序）；关闭时不变。
+    // 短块降权打开时 FTS 命中按调整分重排（稳定排序：同分保持 rank 原顺序），再截回 limit；
+    // 关闭时不变。
     if short.is_some() {
         fts_rows.sort_by(|a, b| {
             a.score
                 .partial_cmp(&b.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        fts_rows.truncate(limit.max(1) as usize);
     }
 
     let fts_top = fts_rows.iter().map(|r| -r.score).fold(0.0f64, f64::max);
@@ -326,22 +336,47 @@ mod tests {
         assert_eq!(penalize_short(-20.0, 99, Some(200)), -20.0, "不足一半：笔记不降权");
         assert_eq!(penalize_short(-20.0, 42, Some(240)), -20.0, "不足一半：笔记不降权");
         assert_eq!(penalize_short(-20.0, 120, Some(240)), -10.0, "240 的一半：乘 0.5");
+        assert_eq!(penalize_short(-20.0, 100, Some(201)), -20.0, "奇数阈值 201：100 不足一半");
+        assert!((penalize_short(-20.0, 101, Some(201)) + 20.0 * 101.0 / 201.0).abs() < 1e-9);
         assert_eq!(penalize_short(-20.0, 0, Some(200)), 0.0, "空正文：乘 0");
         assert_eq!(penalize_short(-7.5, 10, None), -7.5, "关闭时原样");
     }
 
     #[test]
+    fn penalty_widens_the_candidate_pool_before_reranking() {
+        let (_dir, pool) = bootstrap("kw_widen");
+        // 三条落在降权区间的块按原始 bm25 占满前排（limit=2 只取得到它们），长块原始名次第 4
+        let long = band_chunk(60);
+        for i in 1..=3 {
+            put(&pool, &format!("b{i}"), format!("{} {}", band_chunk(16), i));
+        }
+        put(&pool, "m-long", long);
+        let off = keyword_search_with(&pool, "给水处理", "ns", 2, None, false).expect("off");
+        assert_eq!(ids(&off), vec!["b1", "b2"], "关闭时按原始 bm25 截到 limit，长块进不来");
+        let on = keyword_search_with(&pool, "给水处理", "ns", 2, Some(200), true).expect("on");
+        assert_eq!(ids(&on), vec!["m-long", "b1"], "打开时先取宽再重排：不被降权的长块回到第 1 位，结果仍截到 limit");
+    }
+
+    #[test]
     fn like_hit_outranks_fts_hits_and_is_not_penalized() {
         let (_dir, pool) = bootstrap("kw_like_top");
-        // 三条都含 token「给水」；LIKE 模式「给水 给水」也都匹配，但 limit=1 只取第一条做精确命中
+        // m-1 同时是 LIKE 命中和 FTS 命中（去重后只算精确命中）；另两条只在 FTS 通道。
+        // 查询「给水 给水」对三条都 LIKE 命中、按 rowid 只取到 m-1。
         put(&pool, "m-1", "给水 给水");
-        put(&pool, "m-2", format!("给水 给水 {}", "运行 规程 ".repeat(60).trim_end()));
-        put(&pool, "m-3", format!("给水 给水 {}", "事故 处理 ".repeat(60).trim_end()));
-        let rs = keyword_search_with(&pool, "给水 给水", "ns", 1, Some(200), true).expect("search");
+        put(&pool, "m-2", format!("给水 {}", "运行 规程 ".repeat(60).trim_end()));
+        put(&pool, "m-3", format!("给水 {}", "事故 处理 ".repeat(60).trim_end()));
+        let rs = keyword_search_with(&pool, "给水 给水", "ns", 3, Some(200), true).expect("search");
+        assert_eq!(rs.len(), 3, "1 条精确命中 + 2 条 FTS 命中");
         assert_eq!(rs[0].source, "like_fallback");
         assert_eq!(rs[0].memory_id, "m-1");
-        assert_eq!(rs[0].score, -20.0, "短块降权不作用于精确命中；本批 FTS 幅度不足 20 → 取 20");
         assert!(rs[1..].iter().all(|r| r.source == "fts5_keyword"));
+        let fts_top = rs[1..].iter().map(|r| -r.score).fold(0.0f64, f64::max);
+        assert!(
+            (rs[0].score + like_magnitude(fts_top, true)).abs() < 1e-9,
+            "精确命中幅度 = max(20, 本批 FTS 最高幅度 + 1)：like={} fts_top={}",
+            rs[0].score,
+            fts_top
+        );
         assert!(rs[1..].iter().all(|r| r.score > rs[0].score), "精确命中幅度最大");
     }
 
