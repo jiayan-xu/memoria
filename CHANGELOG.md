@@ -1,5 +1,19 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-28 — v0.5.1：写入整合 UPDATE 不再覆盖调用方显式 supersedes_id
+
+### 问题
+- 启用写入整合（`MEMORIA_CONSOLIDATION_URL`）时，若调用方已显式传入 `supersedes_id`，整合判定为 UPDATE 仍会无条件用模型选出的 `target_id` 覆盖该参数。
+- 当模型选中的旧记忆与调用方指定的目标不同，系统会取代错误对象，而响应仍返回 `superseded_explicit`，与调用方意图不符。
+
+### 修复
+- 在写入整合的 UPDATE 分支引入三态裁决：调用方未指定（含空串）或指定的就是整合目标时沿用原行为（记 `UPDATE`）；调用方指定了不同目标时保留显式目标不改 `safe_args`，`consolidation_log` 记新动作 `UPDATE_KEEP_EXPLICIT` 并以整合目标为 `target_id`、在 `reason` 中留痕；整合目标无效时维持原行为（记 `UPDATE_BAD_TARGET`）。
+- 动作分布查询（`action_stats`）与运维快照按字符串分组统计，新动作名可直接出现，无需额外解析。
+
+### 测试
+- 经 `handle_tool_call` 的整合路径新增回归测试：显式指定旧记忆 A、mock 整合判定返回旧记忆 B，断言最终只有 A 被取代、B 保持现行，且日志记录 `UPDATE_KEEP_EXPLICIT`。
+- 三态裁决纯函数新增四条单元测试（空串视同未指定、同目标、目标冲突、整合目标无效）。
+
 ## 2026-12-23 — v0.5.0：全文索引侧切词 + 关键词通道短块降权（两个开关，默认关）
 
 ### 全文索引侧切词（`MEMORIA_FTS_TOKENIZE`）
