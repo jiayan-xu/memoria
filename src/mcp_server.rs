@@ -1016,6 +1016,33 @@ fn rpc_error(id: &serde_json::Value, code: i32, msg: &str) -> serde_json::Value 
 
 // ── Tool dispatch ──
 
+/// 写入整合 UPDATE 与调用方显式 supersedes_id 的三态裁决（纯函数）。
+/// `dispatch` 按 `as_str()` 读取该字段；此处把未传或空串视为未指定目标。
+#[derive(Debug, PartialEq, Eq)]
+enum UpdateSupersedeResolution {
+    /// 调用方未指定或指定的就是整合目标 → 采用 tid，记 UPDATE
+    Adopt(String),
+    /// 调用方指定了不同目标 → 保留调用方目标，记 UPDATE_KEEP_EXPLICIT
+    KeepExplicit(String),
+    /// 整合目标无效（不存在 / 跨 ns / 非现行 tip）→ 记 UPDATE_BAD_TARGET
+    BadTarget,
+}
+
+fn resolve_update_supersede(
+    explicit: &str,
+    tid: &str,
+    valid: bool,
+) -> UpdateSupersedeResolution {
+    if !valid {
+        return UpdateSupersedeResolution::BadTarget;
+    }
+    if explicit.is_empty() || explicit == tid {
+        UpdateSupersedeResolution::Adopt(tid.to_string())
+    } else {
+        UpdateSupersedeResolution::KeepExplicit(explicit.to_string())
+    }
+}
+
 async fn handle_tool_call(
     state: &Arc<AppState>,
     params: &serde_json::Map<String, serde_json::Value>,
@@ -1544,27 +1571,50 @@ async fn handle_tool_call(
                             })
                             .await
                             .unwrap_or(false);
-                            if valid {
-                                safe_args.insert("supersedes_id".into(), serde_json::json!(tid));
-                                crate::consolidation::record_decision(
-                                    &state.pool,
-                                    &ns,
-                                    "UPDATE",
-                                    Some(tid.as_str()),
-                                    &d.reason,
-                                    content_len,
-                                    t_cons.elapsed().as_millis() as u64,
-                                );
-                            } else {
-                                crate::consolidation::record_decision(
-                                    &state.pool,
-                                    &ns,
-                                    "UPDATE_BAD_TARGET",
-                                    Some(tid.as_str()),
-                                    &d.reason,
-                                    content_len,
-                                    t_cons.elapsed().as_millis() as u64,
-                                );
+                            let explicit = safe_args
+                                .get("supersedes_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            match resolve_update_supersede(&explicit, &tid, valid) {
+                                UpdateSupersedeResolution::Adopt(tid) => {
+                                    safe_args.insert("supersedes_id".into(), serde_json::json!(tid));
+                                    crate::consolidation::record_decision(
+                                        &state.pool,
+                                        &ns,
+                                        "UPDATE",
+                                        Some(tid.as_str()),
+                                        &d.reason,
+                                        content_len,
+                                        t_cons.elapsed().as_millis() as u64,
+                                    );
+                                }
+                                UpdateSupersedeResolution::KeepExplicit(_) => {
+                                    let reason = format!(
+                                        "调用方已显式指定取代目标，未采用整合目标({})：{}",
+                                        tid, d.reason
+                                    );
+                                    crate::consolidation::record_decision(
+                                        &state.pool,
+                                        &ns,
+                                        "UPDATE_KEEP_EXPLICIT",
+                                        Some(tid.as_str()),
+                                        &reason,
+                                        content_len,
+                                        t_cons.elapsed().as_millis() as u64,
+                                    );
+                                }
+                                UpdateSupersedeResolution::BadTarget => {
+                                    crate::consolidation::record_decision(
+                                        &state.pool,
+                                        &ns,
+                                        "UPDATE_BAD_TARGET",
+                                        Some(tid.as_str()),
+                                        &d.reason,
+                                        content_len,
+                                        t_cons.elapsed().as_millis() as u64,
+                                    );
+                                }
                             }
                         }
                     }
@@ -4816,6 +4866,42 @@ mod tests {
         // 不存在 → 404
         let v = call("memory_confirm", "deadbeef00000000");
         assert_eq!(v["code"], 404, "不存在应 404: {v}");
+    }
+
+    #[test]
+    fn test_resolve_update_supersede_no_explicit_adopts_tid() {
+        use super::{UpdateSupersedeResolution, resolve_update_supersede};
+        assert_eq!(
+            resolve_update_supersede("", "synth_tid_b", true),
+            UpdateSupersedeResolution::Adopt("synth_tid_b".into())
+        );
+    }
+
+    #[test]
+    fn test_resolve_update_supersede_same_target_adopts_tid() {
+        use super::{UpdateSupersedeResolution, resolve_update_supersede};
+        assert_eq!(
+            resolve_update_supersede("synth_tid_b", "synth_tid_b", true),
+            UpdateSupersedeResolution::Adopt("synth_tid_b".into())
+        );
+    }
+
+    #[test]
+    fn test_resolve_update_supersede_conflict_keeps_explicit() {
+        use super::{UpdateSupersedeResolution, resolve_update_supersede};
+        assert_eq!(
+            resolve_update_supersede("synth_tid_a", "synth_tid_b", true),
+            UpdateSupersedeResolution::KeepExplicit("synth_tid_a".into())
+        );
+    }
+
+    #[test]
+    fn test_resolve_update_supersede_invalid_tid_is_bad_target() {
+        use super::{UpdateSupersedeResolution, resolve_update_supersede};
+        assert_eq!(
+            resolve_update_supersede("synth_tid_a", "synth_tid_b", false),
+            UpdateSupersedeResolution::BadTarget
+        );
     }
 
     /// 起一个假的 OpenAI 兼容 chat/completions 服务，恒定返回指向 target_id 的 UPDATE 判定。
