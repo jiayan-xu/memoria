@@ -4818,6 +4818,174 @@ mod tests {
         assert_eq!(v["code"], 404, "不存在应 404: {v}");
     }
 
+    /// 起一个假的 OpenAI 兼容 chat/completions 服务，恒定返回指向 target_id 的 UPDATE 判定。
+    fn spawn_consolidation_mock(target_id: &str) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let target = target_id.to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let Ok(n) = s.read(&mut tmp) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        let len = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= pos + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let decision = serde_json::json!({
+                    "action": "UPDATE",
+                    "target_id": target,
+                    "reason": "合成判定理由",
+                    "entities": [],
+                    "edges": []
+                })
+                .to_string();
+                let body = serde_json::json!({
+                    "choices": [{"message": {"content": decision}}]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        addr
+    }
+
+    /// 调用方显式指定取代 A，整合判定却指向 B：最终必须只取代 A，不能覆盖显式目标。
+    #[tokio::test]
+    async fn test_consolidation_update_keeps_explicit_supersedes_id() {
+        use memoria_core::vector::{DIM, VectorEntry};
+        let ns = "agent/synth";
+        let id_a = "synth_mem_a";
+        let id_b = "synth_mem_b";
+        let content = "合成的新事实内容，用于整合判定覆盖测试";
+
+        let addr = spawn_consolidation_mock(id_b);
+        let base = build_test_state();
+        let mut st = Arc::try_unwrap(base).unwrap_or_else(|_| panic!("unique state"));
+        st.consolidation_url = format!("http://{}/v1/chat/completions", addr);
+        let state = Arc::new(st);
+
+        let badge = memoria_core::auth::register_agent(
+            &state.auth_pool,
+            "synth_tester",
+            "synthetic",
+            &[ns],
+            "admin",
+        )
+        .expect("register agent");
+        {
+            let conn = state.pool.get().unwrap();
+            for (mid, text) in [
+                (id_a, "合成的旧事实 A"),
+                (id_b, "合成的旧事实 B"),
+            ] {
+                conn.execute(
+                    "INSERT INTO memories (id, namespace, content, importance) VALUES (?1, ?2, ?3, 3)",
+                    rusqlite::params![mid, ns, text],
+                )
+                .unwrap();
+            }
+        }
+        // 检索向量与记忆向量余弦 0.8：HNSW 能召回 A/B，但低于近重复阈值 0.92。
+        let mut qv = vec![0.0f32; DIM];
+        qv[0] = 1.0;
+        let mut mv = vec![0.0f32; DIM];
+        mv[0] = 0.8;
+        mv[1] = 0.6;
+        state
+            .hnsw
+            .add(&[
+                VectorEntry { id: id_a.into(), vector: mv.clone() },
+                VectorEntry { id: id_b.into(), vector: mv },
+            ])
+            .unwrap();
+        state.query_cache.put(content, qv);
+
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("content".into(), serde_json::Value::String(content.into()));
+        arguments.insert("namespace".into(), serde_json::Value::String(ns.into()));
+        arguments.insert("supersedes_id".into(), serde_json::Value::String(id_a.into()));
+        let mut params = serde_json::Map::new();
+        params.insert("name".into(), serde_json::Value::String("memory_remember".into()));
+        params.insert("arguments".into(), serde_json::Value::Object(arguments));
+        let resp = handle_tool_call(
+            &state,
+            &params,
+            &serde_json::json!(1),
+            "synth_tester",
+            &badge.badge_token,
+            "synth-trace",
+        )
+        .await;
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text")
+            .to_string();
+        let v: serde_json::Value = serde_json::from_str(&text).expect("remember returns JSON");
+        assert_eq!(v["status"], "remembered", "remember 响应: {text}");
+        let new_id = v["id"].as_str().expect("new id").to_string();
+
+        let conn = state.pool.get().unwrap();
+        let sup_a: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM memories WHERE id = ?1",
+                rusqlite::params![id_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sup_b: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM memories WHERE id = ?1",
+                rusqlite::params![id_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sup_a.as_deref(),
+            Some(new_id.as_str()),
+            "显式目标 A 应被取代，响应: {text}"
+        );
+        assert_eq!(
+            sup_b, None,
+            "整合目标 B 不应被取代，响应: {text}"
+        );
+        let log_action: Option<String> = conn
+            .query_row(
+                "SELECT action FROM consolidation_log ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(
+            log_action.as_deref(),
+            Some("UPDATE_KEEP_EXPLICIT"),
+            "应记录保留显式目标的动作名"
+        );
+    }
+
     #[test]
     fn test_dispatch_namespace_defaults_to_default() {
         let state = build_test_state();
