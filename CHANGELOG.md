@@ -1,5 +1,19 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-29 — v0.5.2：写入整合判「无变化」时不再丢弃调用方显式 supersedes_id
+
+### 问题
+- 启用写入整合（`MEMORIA_CONSOLIDATION_URL`）时，若整合判定为 NOOP 且给出既有记忆 `target_id`，系统会直接返回 `no_change_consolidated` 并跳过写入路径。
+- 当调用方已显式传入 `supersedes_id`，该取代请求会被静默丢弃：指定目标未被取代，新记忆也未写入。
+
+### 修复
+- 在 NOOP 分支引入两态裁决：调用方未指定（含空串）时沿用原行为，记 `NOOP`、不落库并返回既有记忆 id；调用方显式指定非空取代目标（不论是否等于 NOOP 目标）时不采纳「不落库」判定，照常进入原有写入路径，由原有校验应用该目标，目标无效时沿用写入路径原有报错。
+- `consolidation_log` 新增动作 `NOOP_KEEP_EXPLICIT`，`target_id` 记录模型选中的记忆，`reason` 保留判定理由与说明；该 NOOP 判定不参与实体/关系抽取转发，避免落库后产生额外副作用。
+
+### 测试
+- 经 `handle_tool_call` 的整合路径新增回归测试：显式取代旧记忆 A、mock 整合判定返回 NOOP 指向旧记忆 B，断言新记忆落库且只有 A 被取代、B 保持现行，日志记录 `NOOP_KEEP_EXPLICIT` 且 `target_id` 为 B。
+- 新增无显式目标（未传与空串）时 NOOP 不落库的回归测试，保护原有行为；两态裁决纯函数补两条单元测试。
+
 ## 2026-12-28 — v0.5.1：写入整合 UPDATE 不再覆盖调用方显式 supersedes_id
 
 ### 问题
