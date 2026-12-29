@@ -1043,6 +1043,26 @@ fn resolve_update_supersede(
     }
 }
 
+/// 写入整合 NOOP 与调用方显式 supersedes_id 的两态裁决（纯函数）。
+/// `dispatch` 按 `as_str()` 读取该字段；此处把未传或空串视为未指定目标。
+/// 与 UPDATE 不同，NOOP 目标不参与裁决：只要调用方显式指定了取代目标，
+/// 就不采纳「不落库」，照常走写入路径由原有校验应用该目标。
+#[derive(Debug, PartialEq, Eq)]
+enum NoopSupersedeResolution {
+    /// 调用方未指定 → 采纳 NOOP 的不落库判定，记 NOOP
+    Drop,
+    /// 调用方显式指定取代目标（不论是否等于 NOOP target）→ 记 NOOP_KEEP_EXPLICIT
+    KeepExplicit,
+}
+
+fn resolve_noop_supersede(explicit: &str) -> NoopSupersedeResolution {
+    if explicit.is_empty() {
+        NoopSupersedeResolution::Drop
+    } else {
+        NoopSupersedeResolution::KeepExplicit
+    }
+}
+
 async fn handle_tool_call(
     state: &Arc<AppState>,
     params: &serde_json::Map<String, serde_json::Value>,
@@ -1470,8 +1490,8 @@ async fn handle_tool_call(
 
     // ── P1 写入整合（mem0 式，env 门控 + fail-open）────────────────────────
     // 仅 MEMORIA_CONSOLIDATION_URL 非空时启用：语义检索 top-K 既有候选 → LLM 判
-    // ADD/UPDATE/NOOP。UPDATE 注入 supersedes_id 走既有显式取代链；NOOP 直接返回不落库；
-    // LLM 任何失败 → 原生 ADD（哑存储兜底）。实体/关系抽取缓存到 consolidation_decision，
+    // ADD/UPDATE/NOOP。UPDATE 注入 supersedes_id 走既有显式取代链；NOOP 在无显式取代目标时
+    // 直接返回不落库；LLM 任何失败 → 原生 ADD（哑存储兜底）。实体/关系抽取缓存到 consolidation_decision，
     // 插入成功后 fire-and-forget 转发 Kuzu 图谱与 SQLite 实体表（P2）。
     let mut consolidation_decision: Option<crate::consolidation::Decision> = None;
     if (tool == "memory_remember" || tool == "memory") && !state.consolidation_url.is_empty() {
@@ -1527,32 +1547,60 @@ async fn handle_tool_call(
             if let Some(d) = decision {
                 match d.action.as_str() {
                     "NOOP" if d.target_id.is_some() => {
-                        crate::consolidation::record_decision(
-                            &state.pool,
-                            &ns,
-                            "NOOP",
-                            d.target_id.as_deref(),
-                            &d.reason,
-                            content_len,
-                            t_cons.elapsed().as_millis() as u64,
-                        );
-                        // 重复：不落库，直接返回既有记忆 id。
-                        // 无目标的 NOOP 已在 parse 层拒绝（fail-open ADD），此处双保险
-                        let resp = serde_json::json!({
-                            "status": "remembered",
-                            "id": d.target_id.clone().unwrap_or_default(),
-                            "action": "no_change_consolidated",
-                            "reason": d.reason,
-                        })
-                        .to_string();
-                        spawn_audit(
-                            state,
-                            agent_id,
-                            tool,
-                            &serde_json::to_string(&safe_args).unwrap_or_default(),
-                            true,
-                        );
-                        return rpc_ok_text(id, &resp);
+                        let tid = d.target_id.as_deref().unwrap_or_default();
+                        let explicit = safe_args
+                            .get("supersedes_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        match resolve_noop_supersede(&explicit) {
+                            NoopSupersedeResolution::Drop => {
+                                crate::consolidation::record_decision(
+                                    &state.pool,
+                                    &ns,
+                                    "NOOP",
+                                    Some(tid),
+                                    &d.reason,
+                                    content_len,
+                                    t_cons.elapsed().as_millis() as u64,
+                                );
+                                // 重复：不落库，直接返回既有记忆 id。
+                                // 无目标的 NOOP 已在 parse 层拒绝（fail-open ADD），此处双保险
+                                let resp = serde_json::json!({
+                                    "status": "remembered",
+                                    "id": d.target_id.clone().unwrap_or_default(),
+                                    "action": "no_change_consolidated",
+                                    "reason": d.reason,
+                                })
+                                .to_string();
+                                spawn_audit(
+                                    state,
+                                    agent_id,
+                                    tool,
+                                    &serde_json::to_string(&safe_args).unwrap_or_default(),
+                                    true,
+                                );
+                                return rpc_ok_text(id, &resp);
+                            }
+                            NoopSupersedeResolution::KeepExplicit => {
+                                let reason = format!(
+                                    "调用方已显式指定取代目标，未采用不落库判定({})：{}",
+                                    tid, d.reason
+                                );
+                                crate::consolidation::record_decision(
+                                    &state.pool,
+                                    &ns,
+                                    "NOOP_KEEP_EXPLICIT",
+                                    Some(tid),
+                                    &reason,
+                                    content_len,
+                                    t_cons.elapsed().as_millis() as u64,
+                                );
+                                // 照常进入 dispatch 写入路径，由原有校验应用调用方的 supersedes_id。
+                                // 不设置 consolidation_decision：NOOP 判定认为内容无新增信息，
+                                // 不把其抽取的实体/关系转发到 Kuzu 与 SQLite 实体表。
+                            }
+                        }
                     }
                     "UPDATE" => {
                         // 目标预校验（存在 + 同 ns + 现行 tip）；无效目标降级 ADD（防 LLM 幻觉卡死写入）
@@ -1630,7 +1678,11 @@ async fn handle_tool_call(
                         );
                     }
                 }
-                consolidation_decision = Some(d);
+                // NOOP 判定（含 NOOP_KEEP_EXPLICIT）代表无新增事实，不转发实体/关系抽取；
+                // 其余判定照常缓存实体/关系供落库后转发。
+                if d.action != "NOOP" {
+                    consolidation_decision = Some(d);
+                }
             } else {
                 // LLM 失败/解析失败 → fail-open 原生 ADD，但必须可观测
                 crate::consolidation::record_decision(
@@ -4901,6 +4953,26 @@ mod tests {
         assert_eq!(
             resolve_update_supersede("synth_tid_a", "synth_tid_b", false),
             UpdateSupersedeResolution::BadTarget
+        );
+    }
+
+    #[test]
+    fn test_resolve_noop_supersede_empty_drops() {
+        use super::{NoopSupersedeResolution, resolve_noop_supersede};
+        assert_eq!(resolve_noop_supersede(""), NoopSupersedeResolution::Drop);
+    }
+
+    #[test]
+    fn test_resolve_noop_supersede_explicit_keeps() {
+        use super::{NoopSupersedeResolution, resolve_noop_supersede};
+        // 显式目标与 NOOP target 不同，或恰好相同，均不采纳「不落库」判定。
+        assert_eq!(
+            resolve_noop_supersede("synth_mem_a"),
+            NoopSupersedeResolution::KeepExplicit
+        );
+        assert_eq!(
+            resolve_noop_supersede("synth_mem_b"),
+            NoopSupersedeResolution::KeepExplicit
         );
     }
 
