@@ -1,5 +1,12 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-29 — v0.5.3：显式 supersedes_id 时跳过近重复自动取代
+
+### 问题与修复
+- 新写入路径原先先跑近义重复检测，同命名空间余弦 > 0.92 的现行记录一律被标为 `superseded_by`（`evidence=near_dup_detection`），仅跳过恰好等于显式 `supersedes_id` 的那一条；2026-12-29 生产实证显示，调用方显式取代某条旧记忆时，另一条与新记忆高相似但未被指定的现行记录会被连带取代。
+- 调用方传入非空 `supersedes_id` 时整段跳过近重复自动取代，只按原有校验与事务应用显式目标；返回 action 仍为 `superseded_explicit`，`superseded_ids` 仅含显式目标。
+- 未传 `supersedes_id` 时的近重复自动取代、`topic_key` 同主题收敛、精确重复路径（`updated_exact` / `superseded_explicit_exact`）及响应结构均不变，未新增配置开关。
+
 ## 2026-12-29 — v0.5.2：写入整合判「无变化」时不再丢弃调用方显式 supersedes_id
 
 ### 问题

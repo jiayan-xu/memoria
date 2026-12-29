@@ -1,6 +1,6 @@
 //! Rust memory_remember implementation.
 //! Phase 2.5: SQLite INSERT with SHA-256 dedup (compatible with Python side).
-//! Phase P0: 近义重复检测 — HNSW cosine > 0.92 → 旧记忆标记 superseded_by。
+//! Phase P0: 近义重复检测 — HNSW cosine > 0.92 → 旧记忆标记 superseded_by（显式 supersedes_id 时跳过）。
 //! Returns the memory ID (existing or new).
 
 use crate::storage::SqlitePool;
@@ -587,7 +587,10 @@ pub fn remember_with_dedup_ex(
     let mut topic_superseded = false;
 
     // 近义重复检测（同事务内 stamp，边写 updates）
-    if near_dup_enabled() {
+    // 2026-12-29 生产实证：调用方显式指定 supersedes_id 时若仍跑近重复自动取代，
+    // 与新记忆高相似但未被指定的其他现行记录会被连带标成 superseded_by（evidence=near_dup_detection）。
+    // 显式取代语义应按调用方指定目标精确应用，故整段跳过近重复检测。
+    if near_dup_enabled() && supersedes_id.is_none() {
         if let (Some(hnsw_idx), Some(_qc)) = (hnsw, query_cache) {
             let query_vector: Option<Vec<f32>> = candidate_vector.clone();
             if let Some(qv) = query_vector {

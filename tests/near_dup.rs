@@ -254,3 +254,126 @@ fn near_dup_respects_namespace() {
     );
     assert_eq!(superseded_by(&engine.pool, &r1.id), None, "A 不受影响");
 }
+
+fn near_dup_relation_count(pool: &SqlitePool, ns: &str, source_id: &str) -> i64 {
+    let conn = pool.get().expect("pool");
+    conn.query_row(
+        "SELECT COUNT(*) FROM memory_relations
+         WHERE namespace = ? AND source_id = ? AND evidence = 'near_dup_detection'",
+        rusqlite::params![ns, source_id],
+        |r| r.get(0),
+    )
+    .expect("count near_dup relations")
+}
+
+/// 调用方显式指定 supersedes_id 时，近重复自动取代必须整段跳过，
+/// 否则与 C 近义但未被指定的现行 B 会被连带取代（2026-12-29 生产实证）。
+#[test]
+fn near_dup_skipped_when_explicit_supersedes_given() {
+    let dir = std::env::temp_dir().join(format!("memoria_nd_explicit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("mem.db");
+    let ns = "agent/nd_explicit";
+    let engine = MemoriaEngine::new(db.to_str().unwrap()).expect("engine");
+
+    let v_a = unit_vec(1.0, 0.0);
+    engine.cache_query_vector("显式取代-A", v_a.clone());
+    let r1 = remember_with_dedup(
+        &engine.pool, "显式取代-A", "fact", 5, "test", ns, "[]",
+        Some(&engine.hnsw), Some(&engine.query_cache),
+        None, None, None, None, None, None, None, None,
+    )
+    .expect("remember A");
+    let id_a = r1.id.clone();
+
+    // B 与 A 余弦 0.5（低于阈值）→ A、B 均保持 tip
+    let v_b = unit_vec(0.5, 0.866);
+    engine.cache_query_vector("显式取代-B", v_b.clone());
+    let r2 = remember_with_dedup(
+        &engine.pool, "显式取代-B", "fact", 5, "test", ns, "[]",
+        Some(&engine.hnsw), Some(&engine.query_cache),
+        None, None, None, None, None, None, None, None,
+    )
+    .expect("remember B");
+    let id_b = r2.id.clone();
+
+    // C 与 B 余弦 ≈ 0.998 > 0.92，但与 A 余弦 0.55 < 0.92；显式取代 A
+    let v_c = unit_vec(0.55, 0.835);
+    engine.cache_query_vector("显式取代-C", v_c.clone());
+    let r3 = remember_with_dedup(
+        &engine.pool, "显式取代-C", "fact", 5, "test", ns, "[]",
+        Some(&engine.hnsw), Some(&engine.query_cache),
+        None, None, Some(&id_a), None, None, None, None, None,
+    )
+    .expect("remember C");
+
+    assert_eq!(
+        superseded_by(&engine.pool, &id_b),
+        None,
+        "显式 supersedes_id 时不得连带近重复取代 B"
+    );
+    assert_eq!(
+        near_dup_relation_count(&engine.pool, ns, &id_b),
+        0,
+        "关系表不应有 source=B 的 near_dup_detection 行"
+    );
+    assert_eq!(
+        superseded_by(&engine.pool, &id_a),
+        Some(r3.id.clone()),
+        "A.superseded_by 必须等于 C"
+    );
+    assert_eq!(r3.action, "superseded_explicit", "返回 action 必须为 superseded_explicit");
+    assert_eq!(r3.superseded_ids, vec![id_a.clone()], "superseded_ids 只能含显式目标 A");
+}
+
+/// 未传 supersedes_id 时，近重复自动取代行为保持不变。
+#[test]
+fn near_dup_without_explicit_supersedes_still_merges() {
+    let dir = std::env::temp_dir().join(format!("memoria_nd_noexplicit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("mem.db");
+    let ns = "agent/nd_no_explicit";
+    let engine = MemoriaEngine::new(db.to_str().unwrap()).expect("engine");
+
+    engine.cache_query_vector("旧行为-A", unit_vec(1.0, 0.0));
+    let r1 = remember_with_dedup(
+        &engine.pool, "旧行为-A", "fact", 5, "test", ns, "[]",
+        Some(&engine.hnsw), Some(&engine.query_cache),
+        None, None, None, None, None, None, None, None,
+    )
+    .expect("remember A");
+    let id_a = r1.id.clone();
+
+    engine.cache_query_vector("旧行为-B", unit_vec(0.5, 0.866));
+    let r2 = remember_with_dedup(
+        &engine.pool, "旧行为-B", "fact", 5, "test", ns, "[]",
+        Some(&engine.hnsw), Some(&engine.query_cache),
+        None, None, None, None, None, None, None, None,
+    )
+    .expect("remember B");
+    let id_b = r2.id.clone();
+
+    engine.cache_query_vector("旧行为-C", unit_vec(0.55, 0.835));
+    let r3 = remember_with_dedup(
+        &engine.pool, "旧行为-C", "fact", 5, "test", ns, "[]",
+        Some(&engine.hnsw), Some(&engine.query_cache),
+        None, None, None, None, None, None, None, None,
+    )
+    .expect("remember C");
+
+    assert_eq!(
+        superseded_by(&engine.pool, &id_b),
+        Some(r3.id.clone()),
+        "未传显式目标时 B 仍应被近重复的 C 取代"
+    );
+    assert_eq!(
+        near_dup_relation_count(&engine.pool, ns, &id_b),
+        1,
+        "关系表应保留 source=B 的 near_dup_detection 行"
+    );
+    assert_eq!(superseded_by(&engine.pool, &id_a), None, "A 不受影响");
+    assert_eq!(r3.action, "superseded_near_dup", "返回 action 必须为 superseded_near_dup");
+    assert_eq!(r3.superseded_ids, vec![id_b.clone()], "superseded_ids 应为 [B]");
+}
