@@ -240,7 +240,7 @@ pub fn auto_entity_id(ns: &str, name: &str) -> String {
 use memoria_core::storage::SqlitePool;
 
 /// 把一次整合判定写入 `consolidation_log`（可观测，不阻塞业务——失败只打日志）。
-/// action：ADD | UPDATE | NOOP | FAIL_OPEN | UPDATE_BAD_TARGET | UPDATE_KEEP_EXPLICIT
+/// action：ADD | UPDATE | NOOP | FAIL_OPEN | UPDATE_BAD_TARGET | UPDATE_KEEP_EXPLICIT | NOOP_KEEP_EXPLICIT
 pub fn record_decision(
     pool: &SqlitePool,
     namespace: &str,

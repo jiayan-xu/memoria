@@ -1043,6 +1043,26 @@ fn resolve_update_supersede(
     }
 }
 
+/// 写入整合 NOOP 与调用方显式 supersedes_id 的两态裁决（纯函数）。
+/// `dispatch` 按 `as_str()` 读取该字段；此处把未传或空串视为未指定目标。
+/// 与 UPDATE 不同，NOOP 目标不参与裁决：只要调用方显式指定了取代目标，
+/// 就不采纳「不落库」，照常走写入路径由原有校验应用该目标。
+#[derive(Debug, PartialEq, Eq)]
+enum NoopSupersedeResolution {
+    /// 调用方未指定 → 采纳 NOOP 的不落库判定，记 NOOP
+    Drop,
+    /// 调用方显式指定取代目标（不论是否等于 NOOP target）→ 记 NOOP_KEEP_EXPLICIT
+    KeepExplicit,
+}
+
+fn resolve_noop_supersede(explicit: &str) -> NoopSupersedeResolution {
+    if explicit.is_empty() {
+        NoopSupersedeResolution::Drop
+    } else {
+        NoopSupersedeResolution::KeepExplicit
+    }
+}
+
 async fn handle_tool_call(
     state: &Arc<AppState>,
     params: &serde_json::Map<String, serde_json::Value>,
@@ -1470,8 +1490,8 @@ async fn handle_tool_call(
 
     // ── P1 写入整合（mem0 式，env 门控 + fail-open）────────────────────────
     // 仅 MEMORIA_CONSOLIDATION_URL 非空时启用：语义检索 top-K 既有候选 → LLM 判
-    // ADD/UPDATE/NOOP。UPDATE 注入 supersedes_id 走既有显式取代链；NOOP 直接返回不落库；
-    // LLM 任何失败 → 原生 ADD（哑存储兜底）。实体/关系抽取缓存到 consolidation_decision，
+    // ADD/UPDATE/NOOP。UPDATE 注入 supersedes_id 走既有显式取代链；NOOP 在无显式取代目标时
+    // 直接返回不落库；LLM 任何失败 → 原生 ADD（哑存储兜底）。实体/关系抽取缓存到 consolidation_decision，
     // 插入成功后 fire-and-forget 转发 Kuzu 图谱与 SQLite 实体表（P2）。
     let mut consolidation_decision: Option<crate::consolidation::Decision> = None;
     if (tool == "memory_remember" || tool == "memory") && !state.consolidation_url.is_empty() {
@@ -1527,32 +1547,60 @@ async fn handle_tool_call(
             if let Some(d) = decision {
                 match d.action.as_str() {
                     "NOOP" if d.target_id.is_some() => {
-                        crate::consolidation::record_decision(
-                            &state.pool,
-                            &ns,
-                            "NOOP",
-                            d.target_id.as_deref(),
-                            &d.reason,
-                            content_len,
-                            t_cons.elapsed().as_millis() as u64,
-                        );
-                        // 重复：不落库，直接返回既有记忆 id。
-                        // 无目标的 NOOP 已在 parse 层拒绝（fail-open ADD），此处双保险
-                        let resp = serde_json::json!({
-                            "status": "remembered",
-                            "id": d.target_id.clone().unwrap_or_default(),
-                            "action": "no_change_consolidated",
-                            "reason": d.reason,
-                        })
-                        .to_string();
-                        spawn_audit(
-                            state,
-                            agent_id,
-                            tool,
-                            &serde_json::to_string(&safe_args).unwrap_or_default(),
-                            true,
-                        );
-                        return rpc_ok_text(id, &resp);
+                        let tid = d.target_id.as_deref().unwrap_or_default();
+                        let explicit = safe_args
+                            .get("supersedes_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        match resolve_noop_supersede(&explicit) {
+                            NoopSupersedeResolution::Drop => {
+                                crate::consolidation::record_decision(
+                                    &state.pool,
+                                    &ns,
+                                    "NOOP",
+                                    Some(tid),
+                                    &d.reason,
+                                    content_len,
+                                    t_cons.elapsed().as_millis() as u64,
+                                );
+                                // 重复：不落库，直接返回既有记忆 id。
+                                // 无目标的 NOOP 已在 parse 层拒绝（fail-open ADD），此处双保险
+                                let resp = serde_json::json!({
+                                    "status": "remembered",
+                                    "id": d.target_id.clone().unwrap_or_default(),
+                                    "action": "no_change_consolidated",
+                                    "reason": d.reason,
+                                })
+                                .to_string();
+                                spawn_audit(
+                                    state,
+                                    agent_id,
+                                    tool,
+                                    &serde_json::to_string(&safe_args).unwrap_or_default(),
+                                    true,
+                                );
+                                return rpc_ok_text(id, &resp);
+                            }
+                            NoopSupersedeResolution::KeepExplicit => {
+                                let reason = format!(
+                                    "调用方已显式指定取代目标，未采用不落库判定({})：{}",
+                                    tid, d.reason
+                                );
+                                crate::consolidation::record_decision(
+                                    &state.pool,
+                                    &ns,
+                                    "NOOP_KEEP_EXPLICIT",
+                                    Some(tid),
+                                    &reason,
+                                    content_len,
+                                    t_cons.elapsed().as_millis() as u64,
+                                );
+                                // 照常进入 dispatch 写入路径，由原有校验应用调用方的 supersedes_id。
+                                // 不设置 consolidation_decision：NOOP 判定认为内容无新增信息，
+                                // 不把其抽取的实体/关系转发到 Kuzu 与 SQLite 实体表。
+                            }
+                        }
                     }
                     "UPDATE" => {
                         // 目标预校验（存在 + 同 ns + 现行 tip）；无效目标降级 ADD（防 LLM 幻觉卡死写入）
@@ -1630,7 +1678,11 @@ async fn handle_tool_call(
                         );
                     }
                 }
-                consolidation_decision = Some(d);
+                // NOOP 判定（含 NOOP_KEEP_EXPLICIT）代表无新增事实，不转发实体/关系抽取；
+                // 其余判定照常缓存实体/关系供落库后转发。
+                if d.action != "NOOP" {
+                    consolidation_decision = Some(d);
+                }
             } else {
                 // LLM 失败/解析失败 → fail-open 原生 ADD，但必须可观测
                 crate::consolidation::record_decision(
@@ -4904,10 +4956,34 @@ mod tests {
         );
     }
 
-    /// 起一个假的 OpenAI 兼容 chat/completions 服务，恒定返回指向 target_id 的 UPDATE 判定。
-    fn spawn_consolidation_mock(target_id: &str) -> std::net::SocketAddr {
+    #[test]
+    fn test_resolve_noop_supersede_empty_drops() {
+        use super::{NoopSupersedeResolution, resolve_noop_supersede};
+        assert_eq!(resolve_noop_supersede(""), NoopSupersedeResolution::Drop);
+    }
+
+    #[test]
+    fn test_resolve_noop_supersede_explicit_keeps() {
+        use super::{NoopSupersedeResolution, resolve_noop_supersede};
+        // 显式目标与 NOOP target 不同，或恰好相同，均不采纳「不落库」判定。
+        assert_eq!(
+            resolve_noop_supersede("synth_mem_a"),
+            NoopSupersedeResolution::KeepExplicit
+        );
+        assert_eq!(
+            resolve_noop_supersede("synth_mem_b"),
+            NoopSupersedeResolution::KeepExplicit
+        );
+    }
+
+    /// 起一个假的 OpenAI 兼容 chat/completions 服务，恒定返回指定 action 与 target_id 的判定。
+    fn spawn_consolidation_mock_action(
+        target_id: &str,
+        action: &str,
+    ) -> std::net::SocketAddr {
         use std::io::{Read, Write};
         let target = target_id.to_string();
+        let action = action.to_string();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -4937,7 +5013,7 @@ mod tests {
                     }
                 }
                 let decision = serde_json::json!({
-                    "action": "UPDATE",
+                    "action": action,
                     "target_id": target,
                     "reason": "合成判定理由",
                     "entities": [],
@@ -4957,6 +5033,11 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// 原有夹具包装：恒定返回指向 target_id 的 UPDATE 判定。
+    fn spawn_consolidation_mock(target_id: &str) -> std::net::SocketAddr {
+        spawn_consolidation_mock_action(target_id, "UPDATE")
     }
 
     /// 调用方显式指定取代 A，整合判定却指向 B：最终必须只取代 A，不能覆盖显式目标。
@@ -5070,6 +5151,180 @@ mod tests {
             Some("UPDATE_KEEP_EXPLICIT"),
             "应记录保留显式目标的动作名"
         );
+    }
+
+    const SYNTH_NOOP_CONTENT: &str = "合成的新事实内容，用于整合判定 NOOP 回归测试";
+
+    /// NOOP 路径用例的公共夹具：命名空间 agent/synth 插入旧记忆 A/B，
+    /// 召回向量与内容向量余弦 0.8（低于近重复阈值 0.92），整合判定服务返回指定 action + target_id。
+    fn setup_consolidation_noop_state(action: &str, target_id: &str) -> (Arc<AppState>, String) {
+        use memoria_core::vector::{DIM, VectorEntry};
+        let ns = "agent/synth";
+        let addr = spawn_consolidation_mock_action(target_id, action);
+        let base = build_test_state();
+        let mut st = Arc::try_unwrap(base).unwrap_or_else(|_| panic!("unique state"));
+        st.consolidation_url = format!("http://{}/v1/chat/completions", addr);
+        let state = Arc::new(st);
+        let badge = memoria_core::auth::register_agent(
+            &state.auth_pool,
+            "synth_tester",
+            "synthetic",
+            &[ns],
+            "admin",
+        )
+        .expect("register agent");
+        {
+            let conn = state.pool.get().unwrap();
+            for (mid, text) in [
+                ("synth_mem_a", "合成的旧事实 A"),
+                ("synth_mem_b", "合成的旧事实 B"),
+            ] {
+                conn.execute(
+                    "INSERT INTO memories (id, namespace, content, importance) VALUES (?1, ?2, ?3, 3)",
+                    rusqlite::params![mid, ns, text],
+                )
+                .unwrap();
+            }
+        }
+        let mut qv = vec![0.0f32; DIM];
+        qv[0] = 1.0;
+        let mut mv = vec![0.0f32; DIM];
+        mv[0] = 0.8;
+        mv[1] = 0.6;
+        state
+            .hnsw
+            .add(&[
+                VectorEntry { id: "synth_mem_a".into(), vector: mv.clone() },
+                VectorEntry { id: "synth_mem_b".into(), vector: mv },
+            ])
+            .unwrap();
+        state.query_cache.put(SYNTH_NOOP_CONTENT, qv);
+        (state, badge.badge_token)
+    }
+
+    /// 调用方显式指定取代 A，整合判定却为 NOOP 指向 B：不得静默丢弃显式取代请求。
+    #[tokio::test]
+    async fn test_consolidation_noop_keeps_explicit_supersedes_id() {
+        let ns = "agent/synth";
+        let id_a = "synth_mem_a";
+        let id_b = "synth_mem_b";
+        let (state, badge_token) = setup_consolidation_noop_state("NOOP", id_b);
+
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("content".into(), serde_json::Value::String(SYNTH_NOOP_CONTENT.into()));
+        arguments.insert("namespace".into(), serde_json::Value::String(ns.into()));
+        arguments.insert("supersedes_id".into(), serde_json::Value::String(id_a.into()));
+        let mut params = serde_json::Map::new();
+        params.insert("name".into(), serde_json::Value::String("memory_remember".into()));
+        params.insert("arguments".into(), serde_json::Value::Object(arguments));
+        let resp = handle_tool_call(
+            &state,
+            &params,
+            &serde_json::json!(1),
+            "synth_tester",
+            &badge_token,
+            "synth-trace",
+        )
+        .await;
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text")
+            .to_string();
+        let v: serde_json::Value = serde_json::from_str(&text).expect("remember returns JSON");
+        assert_eq!(v["status"], "remembered", "remember 响应: {text}");
+        assert_eq!(v["action"], "superseded_explicit", "remember 响应: {text}");
+        let new_id = v["id"].as_str().expect("new id").to_string();
+        assert_ne!(new_id, id_a, "新 id 不应等于显式目标 A");
+        assert_ne!(new_id, id_b, "新 id 不应等于 NOOP 目标 B");
+
+        let conn = state.pool.get().unwrap();
+        let sup_a: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM memories WHERE id = ?1",
+                rusqlite::params![id_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let sup_b: Option<String> = conn
+            .query_row(
+                "SELECT superseded_by FROM memories WHERE id = ?1",
+                rusqlite::params![id_b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sup_a.as_deref(), Some(new_id.as_str()), "显式目标 A 应被取代，响应: {text}");
+        assert_eq!(sup_b, None, "NOOP 目标 B 不应被取代，响应: {text}");
+        let (log_action, log_target, log_reason): (Option<String>, Option<String>, Option<String>) =
+            conn.query_row(
+                "SELECT action, target_id, reason FROM consolidation_log ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(log_action.as_deref(), Some("NOOP_KEEP_EXPLICIT"));
+        assert_eq!(log_target.as_deref(), Some(id_b));
+        assert!(
+            log_reason
+                .unwrap_or_default()
+                .contains(&format!("({})", id_b)),
+            "reason 应保留 NOOP 目标与判定理由"
+        );
+    }
+
+    /// 整合判定 NOOP 且调用方未指定（含空串）显式目标时，沿用不落库行为。
+    #[tokio::test]
+    async fn test_consolidation_noop_without_explicit_does_not_write() {
+        let ns = "agent/synth";
+        let id_b = "synth_mem_b";
+        let (state, badge_token) = setup_consolidation_noop_state("NOOP", id_b);
+
+        for explicit in [None, Some("")] {
+            let mut arguments = serde_json::Map::new();
+            arguments.insert("content".into(), serde_json::Value::String(SYNTH_NOOP_CONTENT.into()));
+            arguments.insert("namespace".into(), serde_json::Value::String(ns.into()));
+            if let Some(e) = explicit {
+                arguments.insert("supersedes_id".into(), serde_json::Value::String(e.into()));
+            }
+            let mut params = serde_json::Map::new();
+            params.insert("name".into(), serde_json::Value::String("memory_remember".into()));
+            params.insert("arguments".into(), serde_json::Value::Object(arguments));
+            let resp = handle_tool_call(
+                &state,
+                &params,
+                &serde_json::json!(1),
+                "synth_tester",
+                &badge_token,
+                "synth-trace",
+            )
+            .await;
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool text")
+                .to_string();
+            let v: serde_json::Value = serde_json::from_str(&text).expect("remember returns JSON");
+            assert_eq!(v["status"], "remembered", "remember 响应: {text}");
+            assert_eq!(v["action"], "no_change_consolidated", "remember 响应: {text}");
+            assert_eq!(v["id"], id_b, "应返回 NOOP 目标 id，响应: {text}");
+        }
+
+        let conn = state.pool.get().unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM memories WHERE namespace = ?1",
+                rusqlite::params![ns],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2, "NOOP 且无显式目标时不得落库");
+        let (log_action, log_target): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT action, target_id FROM consolidation_log ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(log_action.as_deref(), Some("NOOP"));
+        assert_eq!(log_target.as_deref(), Some(id_b));
     }
 
     #[test]
