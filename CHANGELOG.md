@@ -1,5 +1,9 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-30 — v0.5.4：导出导入携带 memories.confirm_status
+
+`memory_export` / `memory_import` 现传递 `memories.confirm_status`；旧格式导出（缺少该键）导入后该列为 NULL，与 'active' 等价。
+
 ## 2026-12-29 — v0.5.3：显式 supersedes_id 时跳过近重复自动取代
 
 ### 问题与修复

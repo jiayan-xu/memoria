@@ -49,6 +49,9 @@ struct TableSpec {
 }
 
 const TABLES: &[TableSpec] = &[
+    // confirm_status 随导出导入传递（NULL 与 'active' 等价），否则已拒收的行同步到对端会变成现行；
+    // 其余新增列（raw_ref、actor、memory_type、parent_id、evolved_*、topic_key、
+    // event_time、link_count、access_count）仍未导出。
     TableSpec {
         name: "memories",
         columns: &[
@@ -70,6 +73,7 @@ const TABLES: &[TableSpec] = &[
             "valid_from",
             "valid_to",
             "superseded_by",
+            "confirm_status",
         ],
         ns_col: "namespace",
         blob_col: None,
