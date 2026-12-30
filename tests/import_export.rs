@@ -190,3 +190,109 @@ fn migration_manifest_has_checksums() {
     assert_eq!(manifest["row_counts"]["memories"], 2);
     assert_eq!(manifest["row_counts"]["entities"], 1);
 }
+
+#[test]
+fn export_carries_confirm_status_and_import_preserves_it() {
+    let (e1, _db1) = temp_engine("cs1");
+    let conn = e1.pool.get().unwrap();
+    for (id, status) in [
+        ("cs_null", None),
+        ("cs_rejected", Some("rejected")),
+        ("cs_pending", Some("pending")),
+    ] {
+        conn.execute(
+            "INSERT INTO memories(id,namespace,content,confirm_status) VALUES(?1,?2,?3,?4)",
+            params![id, "acme_cs", format!("content {}", id), status],
+        )
+        .unwrap();
+    }
+    let jsonl = export_ns(&e1.pool, "acme_cs", false).unwrap();
+
+    let mut exported: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+    for line in jsonl.lines().skip(1) {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["table"] == "memories" {
+            let row = &v["row"];
+            assert!(
+                row.get("confirm_status").is_some(),
+                "导出 memories 行应带 confirm_status: {:?}",
+                row
+            );
+            exported.insert(
+                row["id"].as_str().unwrap().to_string(),
+                row["confirm_status"].clone(),
+            );
+        }
+    }
+    assert_eq!(exported.len(), 3);
+    assert_eq!(exported["cs_null"], serde_json::Value::Null);
+    assert_eq!(exported["cs_rejected"], "rejected");
+    assert_eq!(exported["cs_pending"], "pending");
+
+    let (e2, _db2) = temp_engine("cs2");
+    let r = import_ns(&e2.pool, "acme_cs", &jsonl, OnConflict::Ignore).unwrap();
+    assert!(r.errors.is_empty(), "导入不应有错误: {:?}", r.errors);
+    assert_eq!(r.inserted, 3);
+
+    let conn2 = e2.pool.get().unwrap();
+    for (id, expected) in [
+        ("cs_null", None),
+        ("cs_rejected", Some("rejected")),
+        ("cs_pending", Some("pending")),
+    ] {
+        let got: Option<String> = conn2
+            .query_row(
+                "SELECT confirm_status FROM memories WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(got.as_deref(), expected, "id={} 的 confirm_status 不一致", id);
+    }
+}
+
+#[test]
+fn import_export_without_confirm_status_writes_null() {
+    let (e1, _db1) = temp_engine("cs3");
+    let conn = e1.pool.get().unwrap();
+    conn.execute(
+        "INSERT INTO memories(id,namespace,content,confirm_status) VALUES(?1,?2,?3,?4)",
+        params!["cs_old", "acme_cs", "旧格式导出", "rejected"],
+    )
+    .unwrap();
+    let jsonl = export_ns(&e1.pool, "acme_cs", false).unwrap();
+
+    // 模拟旧版导出：删掉 memories 行的 confirm_status 键，头行与其他行原样保留
+    let mut old_jsonl = String::new();
+    for (i, line) in jsonl.lines().enumerate() {
+        if i == 0 {
+            old_jsonl.push_str(line);
+        } else {
+            let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v["table"] == "memories" {
+                v["row"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("confirm_status");
+            }
+            old_jsonl.push_str(&serde_json::to_string(&v).unwrap());
+        }
+        old_jsonl.push('\n');
+    }
+
+    let (e2, _db2) = temp_engine("cs4");
+    let r = import_ns(&e2.pool, "acme_cs", &old_jsonl, OnConflict::Ignore).unwrap();
+    assert!(r.errors.is_empty(), "旧格式导入不应有错误: {:?}", r.errors);
+    let got: Option<String> = e2
+        .pool
+        .get()
+        .unwrap()
+        .query_row(
+            "SELECT confirm_status FROM memories WHERE id='cs_old'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(got, None, "缺键时应写 NULL");
+}
