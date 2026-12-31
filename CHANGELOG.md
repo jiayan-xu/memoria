@@ -1,5 +1,19 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-31 — v0.5.5：制度类 docx 按条款号切块（auto 模式，可退回 atx）
+
+### 问题
+- `extract_docx` 把 Word 拍平成纯文本后在每个 `</w:t>` run 边界补一个空格，`5.1 入厂前置条件` 这类条款号行被割裂；`split_markdown_sections` 只认 Markdown 的 `#` 标题，制度类 docx 一行 `#` 都没有，整篇退回 `chunk_text` 定长硬切，条款被拦腰切断（2026-11-01 只能靠手工重切成 44 块）。
+
+### 修复
+- `extract_docx`：不再在 run 边界补空格；去掉 `trim_text(true)`，保留 `xml:space="preserve"` 的首尾空格。
+- 新增 `parse_clause_heading`：识别「条款号 + 标题」短行（≤48 字、不含 `。，；`、`：` 允许、号后可带空格），层级 = 点分层数；`1. 先做` 这类列表项由标点集排除；超过 `MEMORIA_DOC_CLAUSE_MAX_DEPTH`（默认 2）的行留在父条款正文。
+- `split_markdown_sections`：`MEMORIA_DOC_HEADING_DETECT=auto`（默认）且全文没有 ATX 标题时把条款号行当标题；存在 ATX 标题或设为 `atx` 时行为与 0.5.4 逐字节一致。
+- 空壳节合并 `merge_tiny_clause_sections`：正文不足 `MEMORIA_DOC_CLAUSE_MIN_BODY`（默认 60 字）的节只并入自己的子条款，同级或无关条款不并。
+
+### 验证
+- `cargo test --lib -j 2 -- --test-threads=1` 96 通过；三份真实制度 docx 从定长硬切变为 21 / 14 / 1 块（合计 36，对照手工 44 块；考核细则的无编号逐条段落不拆）。
+- 已知限制：纯数字开头的短行（日期行）会被当成一级标题；只影响新入库文档，已入库记忆不变。
 ## 2026-12-30 — v0.5.4：导出导入携带 memories.confirm_status
 
 `memory_export` / `memory_import` 现传递 `memories.confirm_status`；旧格式导出（缺少该键）导入后该列为 NULL，与 'active' 等价。
