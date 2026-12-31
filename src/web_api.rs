@@ -86,7 +86,9 @@ pub fn build_web_api_routes(state: Arc<WebApiState>) -> Router {
         .route("/api/relations", get(api_list_relations))
         .route(
             "/api/documents",
-            get(api_list_documents).post(api_upload_document),
+            get(api_list_documents)
+                .post(api_upload_document)
+                .delete(api_delete_document),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -101,6 +103,11 @@ pub fn build_web_api_routes(state: Arc<WebApiState>) -> Router {
 pub struct DocumentsQuery {
     namespace: Option<String>,
     limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub struct DocumentIdQuery {
+    id: String,
 }
 
 /// 列出文档清单（memory_type=document 且 parent_id 为空）
@@ -268,6 +275,94 @@ async fn api_upload_document(
         Ok(Err(e)) => json_err(StatusCode::UNPROCESSABLE_ENTITY, e),
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("task: {e}")),
     }
+}
+
+/// 文档级硬删：一个事务内删清单行及其名下全部分块，语义与 `DELETE /api/memories` 一致
+/// （确认头 + 二次确认，硬删而非 rejected 软删）。
+/// `doc_id` 取 GET /api/documents 的 id（= POST 响应的 manifest_id、分块的 parent_id）。
+/// 客户端须发送：`X-Confirm: delete-document`；id 走 query：`DELETE /api/documents?id=`
+async fn api_delete_document(
+    State(state): State<Arc<WebApiState>>,
+    Extension(auth): Extension<AuthResult>,
+    Query(q): Query<DocumentIdQuery>,
+    request: Request,
+) -> Result<Json<Value>, StatusCode> {
+    let doc_id = q.id.trim();
+    if doc_id.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let confirm = request
+        .headers()
+        .get("X-Confirm")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if confirm != "delete-document" {
+        return Err(StatusCode::PRECONDITION_REQUIRED);
+    }
+
+    let mut conn = state
+        .pool
+        .get()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mem_ns: String = conn
+        .query_row(
+            "SELECT namespace FROM memories
+             WHERE id = ?1 AND memory_type = 'document'
+               AND (parent_id IS NULL OR parent_id = '')",
+            [doc_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if !auth::check_ns_access(&auth, &mem_ns) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // D0-NS R4：写操作统一策略层（封存名单 / 禁祖先方向）
+    if auth::check_ns_write(&auth, &mem_ns).is_err() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let deleted_chunks: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM memories WHERE parent_id = ?1",
+            [doc_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // 先按「清单 id + 其名下分块」清理关联表，再删 memories：
+    // memories_fts / memory_vectors / memory_hype_vectors 由 mem_ad、mem_ad_vec
+    // 触发器随每行 memories 删除联动清理（与 DELETE /api/memories 同源）。
+    for sql in [
+        "DELETE FROM memory_relations
+         WHERE source_id IN (SELECT id FROM memories WHERE id = ?1 OR parent_id = ?1)
+            OR target_id IN (SELECT id FROM memories WHERE id = ?1 OR parent_id = ?1)",
+        "DELETE FROM entity_mentions
+         WHERE memory_id IN (SELECT id FROM memories WHERE id = ?1 OR parent_id = ?1)",
+        "DELETE FROM decay_log
+         WHERE memory_id IN (SELECT id FROM memories WHERE id = ?1 OR parent_id = ?1)",
+    ] {
+        tx.execute(sql, [doc_id])
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    let n = tx
+        .execute(
+            "DELETE FROM memories WHERE id = ?1 OR parent_id = ?1",
+            [doc_id],
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if n == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    tx.commit()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "doc_id": doc_id,
+        "deleted_chunks": deleted_chunks,
+    })))
 }
 
 // ── /stats ──
