@@ -108,7 +108,7 @@ fn extract_docx(bytes: &[u8]) -> Result<String, String> {
     use quick_xml::events::Event;
 
     let mut reader = Reader::from_str(&xml_content);
-    reader.config_mut().trim_text(true);
+    // `w:t` 内 xml:space="preserve" 的首尾空格是正文，不能 trim
     let mut buf = Vec::new();
     let mut result = String::new();
     let mut in_text = false;
@@ -132,8 +132,8 @@ fn extract_docx(bytes: &[u8]) -> Result<String, String> {
                     .unwrap_or(Cow::Borrowed(""))
                     .into_owned();
                 if name.ends_with(":t") || name == "w:t" || name == "t" {
+                    // Word 把一句话拆成多个 run，按 run 补空格会割裂条款号和正文
                     in_text = false;
-                    result.push(' ');
                 }
                 if name.ends_with(":p") || name == "w:p" || name == "p" {
                     result.push_str("\n\n");
@@ -302,11 +302,12 @@ fn is_clause_punct(c: char) -> bool {
 
 /// 制度类条款号标题：`5入厂监督管理` / `5.2现场核查流程`。返回 (层级, 整行标题)。
 /// 号后必须紧跟标题字符，否则「1. 第一步」等编号列表会被误判为标题；
+/// 含句读的长句多为条款正文（「：」允许，如「4.2各部门具体职责分工：」）；
 /// 超长行多为条款正文，过深层号留在父条款正文内。
 fn parse_clause_heading(line: &str) -> Option<(usize, String)> {
     let t = line.trim();
     let chars = t.chars().count();
-    if chars == 0 || chars > 48 {
+    if chars == 0 || chars > 48 || t.contains(['。', '，', '；']) {
         return None;
     }
     let bytes = t.as_bytes();
@@ -349,33 +350,64 @@ fn has_atx_heading(text: &str) -> bool {
     false
 }
 
-/// 只含条款号标题行的空壳节并入下一节，避免「5入厂管理」单独成块。
+fn clause_number(title: Option<&str>) -> Option<Vec<u32>> {
+    let head = title?
+        .trim()
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
+    let parts: Vec<u32> = head.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn clause_extends(parent: Option<&str>, child: Option<&str>) -> bool {
+    match (clause_number(parent), clause_number(child)) {
+        (Some(p), Some(c)) => c.len() > p.len() && c.starts_with(&p),
+        _ => false,
+    }
+}
+
+fn body_without_heading<'a>(path: &[String], body: &'a str) -> &'a str {
+    if path.is_empty() {
+        body
+    } else {
+        match body.find('\n') {
+            Some(pos) => &body[pos + 1..],
+            None => "",
+        }
+    }
+}
+
+/// 只含条款号标题行的空壳节并入其子节，避免「5入厂管理」单独成块；
+/// 同级或无关条款不并，防止跨节串味。
 fn merge_tiny_clause_sections(sections: Vec<(Vec<String>, String)>) -> Vec<(Vec<String>, String)> {
     let min_body = clause_min_body();
-    let n = sections.len();
-    let mut out: Vec<(Vec<String>, String)> = Vec::with_capacity(n);
-    let mut carried = String::new();
-    for (idx, (path, body)) in sections.into_iter().enumerate() {
-        let body_only = if path.is_empty() {
-            body.as_str()
-        } else {
-            match body.find('\n') {
-                Some(pos) => &body[pos + 1..],
-                None => "",
+    let mut out: Vec<(Vec<String>, String)> = Vec::with_capacity(sections.len());
+    let mut pending: Option<(Vec<String>, String)> = None;
+    for (path, body) in sections {
+        let tiny = body_without_heading(&path, &body).chars().count() < min_body;
+        let merged = match pending.take() {
+            Some((p_path, p_body))
+                if clause_extends(
+                    p_path.last().map(|s| s.as_str()),
+                    path.last().map(|s| s.as_str()),
+                ) =>
+            {
+                format!("{p_body}{body}")
             }
+            Some(prev) => {
+                out.push(prev);
+                body
+            }
+            None => body,
         };
-        if body_only.chars().count() < min_body && idx + 1 < n {
-            carried.push_str(&body);
-            continue;
-        }
-        let merged = if carried.is_empty() {
-            body
+        if tiny {
+            pending = Some((path, merged));
         } else {
-            let mut s = std::mem::take(&mut carried);
-            s.push_str(&body);
-            s
-        };
-        out.push((path, merged));
+            out.push((path, merged));
+        }
+    }
+    if let Some(last) = pending {
+        out.push(last);
     }
     out
 }
@@ -875,6 +907,34 @@ mod tests {
     }
 
     #[test]
+    fn extract_docx_joins_runs_without_spurious_spaces() {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buf);
+            writer
+                .start_file("word/document.xml", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer
+                .write_all(
+                    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p><w:r><w:t>5.2</w:t></w:r><w:r><w:t>现场核查流程</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">  保留首尾空格  </w:t></w:r><w:r><w:t>正文</w:t></w:r></w:p>
+</w:body></w:document>"#
+                        .as_bytes(),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let text = extract_docx(buf.get_ref()).expect("extract_docx");
+        assert!(text.contains("5.2现场核查流程"), "got: {text:?}");
+        assert!(!text.contains("5.2 现场核查流程"));
+        assert!(text.contains("  保留首尾空格  正文"), "got: {text:?}");
+    }
+
+    #[test]
     fn excel_serial_formats_date_not_float() {
         // 2023-07-01 12:00:00 ≈ serial 45108.5（1899-12-30 纪元）
         let s = format_excel_serial(45108.5);
@@ -1061,10 +1121,20 @@ mod tests {
             Some((2, "5.2现场核查流程".to_string()))
         );
         assert_eq!(parse_clause_heading("1目的"), Some((1, "1目的".to_string())));
-        // 编号列表、过深层号、超长条款正文都不是标题
+        assert_eq!(
+            parse_clause_heading("4.2各部门具体职责分工："),
+            Some((2, "4.2各部门具体职责分工：".to_string()))
+        );
+        // 编号列表、过深层号、句子与超长条款正文都不是标题
         assert_eq!(parse_clause_heading("1. 先做"), None);
         assert_eq!(parse_clause_heading("2. 第二步"), None);
         assert_eq!(parse_clause_heading("5.2.3初检单证核查内容"), None);
+        assert_eq!(
+            parse_clause_heading(
+                "7.3环保部每月对抽样样品进行热值、特征污染因子含量送检，检测报告移交至运行部和工程部。"
+            ),
+            None
+        );
         assert_eq!(
             parse_clause_heading(&format!("3.1合规优先原则：{}", "长".repeat(60))),
             None
@@ -1144,6 +1214,31 @@ mod tests {
         assert!(parts
             .iter()
             .all(|(p, _)| p == &vec!["5.2现场核查流程".to_string()]));
+    }
+
+    #[test]
+    fn tiny_clause_only_merges_into_own_child() {
+        let _lock = env_lock();
+        let _m1 = EnvOverride::clear("MEMORIA_DOC_HEADING_DETECT");
+        let _m2 = EnvOverride::clear("MEMORIA_DOC_CLAUSE_MAX_DEPTH");
+        let _m3 = EnvOverride::set("MEMORIA_DOC_CLAUSE_MIN_BODY", "60");
+        let para = "为规范管理要求，各部门须严格遵照执行并留存完整检查记录备查。".repeat(2);
+        // 6 是空壳标题，7 是兄弟条款，不应合并
+        let text = format!("6固废存储要求\n7抽样检查要求\n{para}\n");
+        let chunks = chunk_text_structured(&text, CHUNK_CHARS);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, vec!["6固废存储要求".to_string()]);
+        assert_eq!(chunks[1].0, vec!["7抽样检查要求".to_string()]);
+        assert!(!chunks[1].1.contains("6固废存储要求"));
+        // 父条款并入其子条款
+        let nested = format!("5入厂管理\n5.1入厂前置条件\n{para}\n");
+        let merged = chunk_text_structured(&nested, CHUNK_CHARS);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].0,
+            vec!["5入厂管理".to_string(), "5.1入厂前置条件".to_string()]
+        );
+        assert!(merged[0].1.contains("5入厂管理"));
     }
 
     /// 实测工具：对真实制度 docx 打印每块面包屑与正文开头，不做断言。
