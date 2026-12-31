@@ -300,8 +300,8 @@ fn is_clause_punct(c: char) -> bool {
     )
 }
 
-/// 制度类条款号标题：`5入厂监督管理` / `5.2现场核查流程`。返回 (层级, 整行标题)。
-/// 号后必须紧跟标题字符，否则「1. 第一步」等编号列表会被误判为标题；
+/// 制度类条款号标题：`5入厂监督管理` / `5.1 入厂前置条件`。返回 (层级, 整行标题)。
+/// 号与标题间可有空格；列表项「1. 先做」的号后是「.」，由标点集排除；
 /// 含句读的长句多为条款正文（「：」允许，如「4.2各部门具体职责分工：」）；
 /// 超长行多为条款正文，过深层号留在父条款正文内。
 fn parse_clause_heading(line: &str) -> Option<(usize, String)> {
@@ -326,7 +326,7 @@ fn parse_clause_heading(line: &str) -> Option<(usize, String)> {
             i += 1;
         }
     }
-    let first = t[i..].chars().next()?;
+    let first = t[i..].trim_start().chars().next()?;
     if first.is_numeric() || first.is_whitespace() || is_clause_punct(first) {
         return None;
     }
@@ -1124,6 +1124,15 @@ mod tests {
         assert_eq!(
             parse_clause_heading("4.2各部门具体职责分工："),
             Some((2, "4.2各部门具体职责分工：".to_string()))
+        );
+        // 号后空格是 Word 常见排版，标题保留整行原样
+        assert_eq!(
+            parse_clause_heading("5.1 入厂前置条件"),
+            Some((2, "5.1 入厂前置条件".to_string()))
+        );
+        assert_eq!(
+            parse_clause_heading("10.2 资料保存与报送"),
+            Some((2, "10.2 资料保存与报送".to_string()))
         );
         // 编号列表、过深层号、句子与超长条款正文都不是标题
         assert_eq!(parse_clause_heading("1. 先做"), None);
