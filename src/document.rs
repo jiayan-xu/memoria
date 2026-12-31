@@ -270,9 +270,121 @@ fn parse_atx_heading(line: &str) -> Option<(usize, String)> {
     Some((level, title))
 }
 
+fn heading_detect_mode() -> &'static str {
+    let mode = std::env::var("MEMORIA_DOC_HEADING_DETECT").unwrap_or_default();
+    if mode == "atx" {
+        "atx"
+    } else {
+        "auto"
+    }
+}
+
+fn clause_max_depth() -> usize {
+    std::env::var("MEMORIA_DOC_CLAUSE_MAX_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2)
+}
+
+fn clause_min_body() -> usize {
+    std::env::var("MEMORIA_DOC_CLAUSE_MIN_BODY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60)
+}
+
+fn is_clause_punct(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '．' | ',' | '，' | '、' | ';' | '；' | ':' | '：' | '(' | ')' | '（' | '）'
+    )
+}
+
+/// 制度类条款号标题：`5入厂监督管理` / `5.2现场核查流程`。返回 (层级, 整行标题)。
+/// 号后必须紧跟标题字符，否则「1. 第一步」等编号列表会被误判为标题；
+/// 超长行多为条款正文，过深层号留在父条款正文内。
+fn parse_clause_heading(line: &str) -> Option<(usize, String)> {
+    let t = line.trim();
+    let chars = t.chars().count();
+    if chars == 0 || chars > 48 {
+        return None;
+    }
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    let mut level = 1;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    while i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+        level += 1;
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    let first = t[i..].chars().next()?;
+    if first.is_numeric() || first.is_whitespace() || is_clause_punct(first) {
+        return None;
+    }
+    if level > clause_max_depth() {
+        return None;
+    }
+    Some((level, t.to_string()))
+}
+
+fn has_atx_heading(text: &str) -> bool {
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence && parse_atx_heading(line).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 只含条款号标题行的空壳节并入下一节，避免「5入厂管理」单独成块。
+fn merge_tiny_clause_sections(sections: Vec<(Vec<String>, String)>) -> Vec<(Vec<String>, String)> {
+    let min_body = clause_min_body();
+    let n = sections.len();
+    let mut out: Vec<(Vec<String>, String)> = Vec::with_capacity(n);
+    let mut carried = String::new();
+    for (idx, (path, body)) in sections.into_iter().enumerate() {
+        let body_only = if path.is_empty() {
+            body.as_str()
+        } else {
+            match body.find('\n') {
+                Some(pos) => &body[pos + 1..],
+                None => "",
+            }
+        };
+        if body_only.chars().count() < min_body && idx + 1 < n {
+            carried.push_str(&body);
+            continue;
+        }
+        let merged = if carried.is_empty() {
+            body
+        } else {
+            let mut s = std::mem::take(&mut carried);
+            s.push_str(&body);
+            s
+        };
+        out.push((path, merged));
+    }
+    out
+}
+
 /// 按 Markdown 标题切段，并维护标题路径面包屑。
 /// 每段含自身标题行 + 正文；无标题前言 path 为空。
 fn split_markdown_sections(text: &str) -> Vec<(Vec<String>, String)> {
+    // 有 ATX 标题（或强制 atx）时保持旧行为；无 `#` 的制度类文本才走条款号识别
+    let clause_mode = heading_detect_mode() != "atx" && !has_atx_heading(text);
     let mut sections: Vec<(Vec<String>, String)> = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut current = String::new();
@@ -298,7 +410,12 @@ fn split_markdown_sections(text: &str) -> Vec<(Vec<String>, String)> {
             continue;
         }
         if !in_fence {
-            if let Some((level, title)) = parse_atx_heading(line) {
+            let heading = if clause_mode {
+                parse_clause_heading(line)
+            } else {
+                parse_atx_heading(line)
+            };
+            if let Some((level, title)) = heading {
                 let path = path_of(&stack);
                 flush(&path, &mut current, &mut sections);
                 while let Some(&(l, _)) = stack.last() {
@@ -319,6 +436,9 @@ fn split_markdown_sections(text: &str) -> Vec<(Vec<String>, String)> {
     }
     let path = path_of(&stack);
     flush(&path, &mut current, &mut sections);
+    if clause_mode {
+        sections = merge_tiny_clause_sections(sections);
+    }
     sections
 }
 
@@ -695,6 +815,47 @@ pub fn resolve_doc_root(db_path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // 环境变量在进程内全局共享，并行用例必须串行改写
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvOverride {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvOverride {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            // SAFETY: 仅测试内使用，ENV_LOCK 保证与并行用例互斥
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prev }
+        }
+
+        fn clear(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            // SAFETY: 同上
+            unsafe { std::env::remove_var(key) };
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvOverride {
+        fn drop(&mut self) {
+            // SAFETY: 同上
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn chunk_overlaps_and_covers() {
@@ -727,6 +888,7 @@ mod tests {
 
     #[test]
     fn structured_chunks_respect_headings() {
+        let _lock = env_lock();
         let md = "# A\nintro\n\n## B\nbody-b\n\n## C\nbody-c\n";
         let chunks = chunk_text_structured(md, 10_000);
         assert_eq!(chunks.len(), 3);
@@ -743,6 +905,7 @@ mod tests {
 
     #[test]
     fn structured_chunks_ignore_code_fence_headings() {
+        let _lock = env_lock();
         let md = "# R\n```\n# not a heading\n```\nreal\n";
         let chunks = chunk_text_structured(md, 10_000);
         assert_eq!(chunks.len(), 1);
@@ -751,6 +914,7 @@ mod tests {
 
     #[test]
     fn table_chunks_keep_header_and_rows_intact() {
+        let _lock = env_lock();
         // 模拟 Excel 抽出的 TSV：# Sheet 标题 + 表头 + 数据行
         let mut md = String::from("# Sheet: 产量\n列A\t列B\t列C\n");
         for i in 0..80 {
@@ -795,6 +959,7 @@ mod tests {
 
     #[test]
     fn ingest_persists_vectors_when_embed_provided() {
+        let _lock = env_lock();
         let (engine, _dir) = test_engine("ok");
         let out = ingest_plain_text(
             &engine.pool,
@@ -823,6 +988,7 @@ mod tests {
 
     #[test]
     fn ingest_degrades_without_embed() {
+        let _lock = env_lock();
         // fail-open：embed/hnsw 缺失 → 记忆照常写入、无向量（历史行为保持）
         let (engine, _dir) = test_engine("degrade");
         let out = ingest_plain_text(
@@ -849,6 +1015,7 @@ mod tests {
 
     #[test]
     fn ingest_embed_fn_none_also_degrades() {
+        let _lock = env_lock();
         // 回调返回 None（嵌入服务故障）= 单条降级，不阻断 ingestion
         let (engine, _dir) = test_engine("none");
         let broken = |_s: &str| -> Option<Vec<f32>> { None };
@@ -868,5 +1035,150 @@ mod tests {
             .unwrap();
         assert_eq!(nv, 0);
         assert_eq!(out.chunk_count, 2, "分块数不受 embed 影响");
+    }
+
+    fn synthetic_regulation() -> String {
+        let para = "为规范常熟二厂掺烧固体废物的监督管理，保障焚烧设施安全稳定运行，防范公司运营管理风险，依据相关法律法规及标准，结合公司实际制定本条款，各部门须严格遵照执行。";
+        let long_clause = format!(
+            "3.1合规优先原则：严格遵守固废污染防治法律法规、属地法规等管理要求，掺烧活动不得造成设施超负荷运行或超标排放，并确保全过程可追溯、台账完整、责任到人、检查记录留存备查。{}",
+            "补充长度用于超过四十八字符标题上限。".repeat(3)
+        );
+        assert!(long_clause.chars().count() > 48);
+        format!(
+            "1目的\n{para}\n\n3核心原则\n{long_clause}\n\n\
+             5入厂管理\n5.1入厂前置条件\n{para}\n{para}\n\n\
+             5.2现场核查流程\n5.2.3初检单证核查内容\n{para}\n\n\
+             1. 第一步\n2. 第二步\n"
+        )
+    }
+
+    #[test]
+    fn parse_clause_heading_rejects_lists_long_lines_and_deep_numbers() {
+        let _lock = env_lock();
+        let _m = EnvOverride::clear("MEMORIA_DOC_CLAUSE_MAX_DEPTH");
+        assert_eq!(
+            parse_clause_heading("  5.2现场核查流程  "),
+            Some((2, "5.2现场核查流程".to_string()))
+        );
+        assert_eq!(parse_clause_heading("1目的"), Some((1, "1目的".to_string())));
+        // 编号列表、过深层号、超长条款正文都不是标题
+        assert_eq!(parse_clause_heading("1. 先做"), None);
+        assert_eq!(parse_clause_heading("2. 第二步"), None);
+        assert_eq!(parse_clause_heading("5.2.3初检单证核查内容"), None);
+        assert_eq!(
+            parse_clause_heading(&format!("3.1合规优先原则：{}", "长".repeat(60))),
+            None
+        );
+    }
+
+    #[test]
+    fn clause_headings_split_regulation() {
+        let _lock = env_lock();
+        let _m1 = EnvOverride::clear("MEMORIA_DOC_HEADING_DETECT");
+        let _m2 = EnvOverride::clear("MEMORIA_DOC_CLAUSE_MAX_DEPTH");
+        let _m3 = EnvOverride::clear("MEMORIA_DOC_CLAUSE_MIN_BODY");
+        let text = synthetic_regulation();
+        let chunks = chunk_text_structured(&text, CHUNK_CHARS);
+        let paths: Vec<Vec<String>> = chunks.iter().map(|(p, _)| p.clone()).collect();
+        assert_eq!(paths.len(), 4, "paths={paths:?}");
+        assert_eq!(paths[0], vec!["1目的".to_string()]);
+        assert_eq!(paths[1], vec!["3核心原则".to_string()]);
+        assert_eq!(
+            paths[2],
+            vec!["5入厂管理".to_string(), "5.1入厂前置条件".to_string()]
+        );
+        assert_eq!(
+            paths[3],
+            vec!["5入厂管理".to_string(), "5.2现场核查流程".to_string()]
+        );
+        assert!(chunks[1].1.contains("3.1合规优先原则"));
+        assert!(chunks[2].1.contains("5入厂管理"), "空壳标题应并入下一节");
+        assert!(chunks[3].1.contains("5.2.3初检单证核查内容"));
+        assert!(chunks[3].1.contains("1. 第一步"));
+        assert!(chunks[3].1.contains("2. 第二步"));
+        for (path, _) in &chunks {
+            assert!(
+                !path
+                    .iter()
+                    .any(|t| t.contains("5.2.3") || t.contains("第一步") || t.contains("3.1合规")),
+                "正文被误认作标题: {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clause_mode_atx_falls_back_to_fixed_windows() {
+        let _lock = env_lock();
+        let _m = EnvOverride::set("MEMORIA_DOC_HEADING_DETECT", "atx");
+        let text = synthetic_regulation();
+        let chunks = chunk_text_structured(&text, CHUNK_CHARS);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].0.is_empty());
+        assert_eq!(chunks[0].1, text);
+    }
+
+    #[test]
+    fn clause_max_depth_one_only_splits_top_level() {
+        let _lock = env_lock();
+        let _m1 = EnvOverride::set("MEMORIA_DOC_CLAUSE_MAX_DEPTH", "1");
+        let _m2 = EnvOverride::clear("MEMORIA_DOC_HEADING_DETECT");
+        let text = synthetic_regulation();
+        let chunks = chunk_text_structured(&text, CHUNK_CHARS);
+        let titles: Vec<&str> = chunks
+            .iter()
+            .map(|(p, _)| p.last().map(|s| s.as_str()).unwrap_or(""))
+            .collect();
+        assert_eq!(titles, vec!["1目的", "3核心原则", "5入厂管理"]);
+        assert!(chunks[2].1.contains("5.1入厂前置条件"));
+        assert!(chunks[2].1.contains("5.2现场核查流程"));
+    }
+
+    #[test]
+    fn clause_section_over_chunk_chars_keeps_breadcrumb() {
+        let _lock = env_lock();
+        let _m1 = EnvOverride::clear("MEMORIA_DOC_HEADING_DETECT");
+        let _m2 = EnvOverride::clear("MEMORIA_DOC_CLAUSE_MAX_DEPTH");
+        let big = format!("5.2现场核查流程\n{}", "核查内容。".repeat(1200));
+        let parts = chunk_text_structured(&big, 2000);
+        assert!(parts.len() >= 2);
+        assert!(parts
+            .iter()
+            .all(|(p, _)| p == &vec!["5.2现场核查流程".to_string()]));
+    }
+
+    /// 实测工具：对真实制度 docx 打印每块面包屑与正文开头，不做断言。
+    #[test]
+    #[ignore]
+    fn dump_chunks_for_real_docs() {
+        let _lock = env_lock();
+        let dir = match std::env::var("MEMORIA_EVAL_DOCS_DIR") {
+            Ok(d) => PathBuf::from(d),
+            Err(_) => return,
+        };
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("read docs dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("docx"))
+            .collect();
+        files.sort();
+        for path in files {
+            let bytes = fs::read(&path).expect("read docx");
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let kind = detect_kind(&name, None).unwrap_or("docx");
+            let text = extract_text(kind, &bytes).expect("extract text");
+            let chunks = chunk_text_structured(&text, CHUNK_CHARS);
+            println!("=== {name} chunks={}", chunks.len());
+            for (i, (path, body)) in chunks.iter().enumerate() {
+                let crumb = path.join(" › ");
+                let head: String = body.chars().take(30).collect();
+                println!(
+                    "  [{}/{}] {} | {}",
+                    i + 1,
+                    chunks.len(),
+                    crumb,
+                    head.replace('\n', " ")
+                );
+            }
+        }
     }
 }
