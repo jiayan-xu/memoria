@@ -1,5 +1,15 @@
 # 演进日志 / CHANGELOG
 
+## 2026-12-31 — v0.5.6：文档级删除接口 DELETE /api/documents?id=
+
+### 新增
+- `DELETE /api/documents?id=<doc_id>`：按文档清单 id（= `GET /api/documents` 的 `id` / `POST /api/documents` 的 `manifest_id` / 分块的 `parent_id`），在一个事务内硬删清单行及其名下全部分块；返回 200 与 `{"status":"ok","doc_id":"...","deleted_chunks":N}`，仅匹配 `memory_type='document'` 的清单行，0 分块清单同样可删（`deleted_chunks=0`）。
+- 鉴权与确认：与其他 `/api` 路由相同的管理员鉴权；必须带 `X-Confirm: delete-document`，缺失返回 428（与 `DELETE /api/memories` 的 `delete-memory` 同款语义）；未知 doc_id 返回 404，重复删除同一 doc_id 返回 404（首次已删，天然幂等）。
+- 清理范围对照 `DELETE /api/memories`：显式清理 `memory_relations`、`entity_mentions`、`decay_log`，并由 `mem_ad` / `mem_ad_vec` 触发器随每行 `memories` 删除联动清理 `memories_fts`、`memory_vectors`、`memory_hype_vectors`；审计与整合日志为只追加记录，保留。
+
+### 测试
+- 新增 `tests/document_delete_api.rs` 真实 HTTP 集成测试：确认头 428 / 无鉴权 401 / 未知 id 404 / 多分块删除后检索与清单消失、各表零残留 / 0 分块清单 / 重复删除 404 / 同命名空间其它文档不受影响。
+
 ## 2026-12-31 — v0.5.5：制度类 docx 按条款号切块（auto 模式，可退回 atx）
 
 ### 问题
