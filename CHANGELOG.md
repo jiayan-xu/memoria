@@ -7,9 +7,10 @@
 - 文档块（`memory_type='document'`）同样参与软信号。制度、手册类分块无新旧/重要之分，且 temporal 分含 `last_recalled` 项、每次检索后被 `record_recall_access` 刷新，导致同一份数据的排名随检索历史漂移（同实例相隔 40 秒连跑两遍 24 题，9 题前十顺序不同），语义第 1 的金标块被压到第 7 至 9 名。
 
 ### 修复
-- 在 `src/search/mod.rs` 定义两段共享谓词 `SOFT_SIGNAL_VISIBLE_PREDICATE`（`(confirm_status IS NULL OR confirm_status = 'active' OR (? AND confirm_status = 'pending'))`，与 `hybrid.rs` 后置过滤口径一致）与 `SOFT_SIGNAL_NON_DOCUMENT_PREDICATE`（`(memory_type IS NULL OR memory_type <> 'document')`），三条软信号 SQL 统一引用，布尔值经 rusqlite `params!` 绑定。
-- 三个函数新增 `include_pending: bool` 参数，`hybrid_search_reported` 把已有的 `include_pending` 透传；`record_recall_access`、权重、第二阶段重排、hnsw/semantic 均未改动。
+- 在 `src/search/mod.rs` 定义两段共享谓词 `SOFT_SIGNAL_VISIBLE_PREDICATE`（`(confirm_status IS NULL OR confirm_status = 'active' OR (? AND confirm_status = 'pending'))`，confirm_status 口径与后置过滤一致）与 `SOFT_SIGNAL_NON_DOCUMENT_PREDICATE`（`(memory_type IS NULL OR memory_type <> 'document')`），三条软信号 SQL 统一引用，布尔值经 rusqlite `params!` 绑定。被取代行（`superseded_by`）与有效区间（`valid_from` / `valid_to`）仍由后置过滤兜底、未前置到名额预筛。
+- 三个函数新增 `include_pending: bool` 参数，`hybrid_search_reported` 把已有的 `include_pending` 透传；`record_recall_access`、权重、hnsw/semantic 均未改动。
 - 文档判定用 `memory_type` 而非 `parent_id`（生产库有 12 行 entity/preference/relation 记忆带 `parent_id`，并非文档块）。
+- 文档块在二阶段重排按未召回计分（`freq_n=0`、`recency_n=0.5`），频率/新鲜度分量不再随召回历史变化；`FusedResult` 的 `access_count` / `last_recalled` 仍照常填充并返回给客户端。
 
 ### 行为变化
 - 含拒收行的普通记忆命名空间会释放软信号名额，此前拿不到时间/重要度/类别分的现行记忆重新参与排名；`pending` 行仅在 `include_pending=true` 时参与软信号，`rejected` 行永不参与。

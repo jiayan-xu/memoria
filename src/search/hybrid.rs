@@ -357,32 +357,41 @@ pub fn hybrid_search_reported(
         }
     }
 
-    // F1b：补全召回计数/时间元数据（access_count / last_recalled），供 two_stage_rerank 频率+新鲜度加权。
+    // F1b：补全召回计数/时间元数据（access_count / last_recalled），供 two_stage_rerank 频率+新鲜度加权；
+    // 顺带记下 memory_type='document' 的 id，供重排时忽略其召回历史。
+    let mut document_ids = std::collections::HashSet::new();
     if !unique.is_empty() {
         if let Ok(conn) = pool.get() {
             let ids: Vec<String> = unique.iter().map(|r| r.memory_id.clone()).collect();
             let ph = vec!["?"; ids.len()].join(",");
             let sql = format!(
-                "SELECT id, access_count, last_recalled FROM memories WHERE id IN ({})",
+                "SELECT id, access_count, last_recalled, memory_type FROM memories WHERE id IN ({})",
                 ph
             );
             if let Ok(mut stmt) = conn.prepare(&sql) {
-                let meta: std::collections::HashMap<String, (i64, Option<String>)> = stmt
+                let meta: std::collections::HashMap<
+                    String,
+                    (i64, Option<String>, Option<String>),
+                > = stmt
                     .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             (
                                 row.get::<_, i64>(1).unwrap_or(0),
                                 row.get::<_, Option<String>>(2)?,
+                                row.get::<_, Option<String>>(3)?,
                             ),
                         ))
                     })
                     .map(|rows| rows.flatten().collect())
                     .unwrap_or_default();
                 for r in unique.iter_mut() {
-                    if let Some((c, t)) = meta.get(&r.memory_id) {
+                    if let Some((c, t, mtype)) = meta.get(&r.memory_id) {
                         r.access_count = *c;
                         r.last_recalled = t.clone();
+                        if mtype.as_deref() == Some("document") {
+                            document_ids.insert(r.memory_id.clone());
+                        }
                     }
                 }
             }
@@ -432,7 +441,7 @@ pub fn hybrid_search_reported(
         sem_w,
         kw_w,
         rrf_theoretical_max,
-        &std::collections::HashSet::new(),
+        &document_ids,
     );
 
     // 主通道保底（P0 召回修复，2026-07-26）：semantic/keyword 是核心召回通道，
@@ -534,7 +543,7 @@ fn two_stage_rerank(
     w_sem: f64,
     w_kw: f64,
     rrf_theoretical_max: f64,
-    _document_ids: &std::collections::HashSet<String>,
+    document_ids: &std::collections::HashSet<String>,
 ) {
     if results.is_empty() {
         return;
@@ -609,18 +618,26 @@ fn two_stage_rerank(
         } else {
             0.0
         };
-        // F1b：频率饱和（access_count/(access_count+K)）+ 新鲜度指数衰减（按 last_recalled 距今年化）
-        let c = r.access_count as f64;
+        // F1b：频率饱和（access_count/(access_count+K)）+ 新鲜度指数衰减（按 last_recalled 距今年化）。
+        // 文档块按从未被召回计分（freq_n=0、recency_n=0.5）：制度/手册分块的召回计数只反映
+        // 被检索过、不反映有用性，若按 record_recall_access 回写的值加权，同一查询的分数
+        // 会随检索历史变化；非文档行仍照常吃 F1b。
+        let is_document = document_ids.contains(&r.memory_id);
+        let c = if is_document { 0.0 } else { r.access_count as f64 };
         let freq_n = c / (c + k_freq);
-        let recency_n = match &r.last_recalled {
-            Some(t) => {
-                let secs = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S")
-                    .map(|d| d.and_utc().timestamp())
-                    .unwrap_or(now_secs);
-                let age_h = ((now_secs - secs) as f64 / 3600.0).max(0.0);
-                (-lambda * age_h).exp()
+        let recency_n = if is_document {
+            0.5
+        } else {
+            match &r.last_recalled {
+                Some(t) => {
+                    let secs = chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S")
+                        .map(|d| d.and_utc().timestamp())
+                        .unwrap_or(now_secs);
+                    let age_h = ((now_secs - secs) as f64 / 3600.0).max(0.0);
+                    (-lambda * age_h).exp()
+                }
+                None => 0.5,
             }
-            None => 0.5,
         };
         // 近精确语义匹配 boost：cosine ≥ 阈值时，沿 [阈值,1.0] 线性 ramp 加成，
         // 确保「自匹配/近自匹配」恒定顶进 top-k，不被重排埋没。
