@@ -275,6 +275,8 @@ async fn health_check(State(state): State<Arc<AppState>>) -> Json<serde_json::Va
             "message": emb.message,
             "duration_ms": emb.duration_ms,
         },
+        "hnsw_audit": state.hnsw.audit_health(),
+        "hype_audit": state.hype_hnsw.audit_health(),
     }))
 }
 
@@ -344,6 +346,8 @@ async fn health_check_full(
         "service": "memoria",
         "version": env!("MEMORIA_BUILD_VERSION"),
         "embed": embed_check,
+        "hnsw_audit": state.hnsw.audit_health(),
+        "hype_audit": state.hype_hnsw.audit_health(),
         "report": report,
     })))
 }
@@ -2536,14 +2540,50 @@ fn dispatch(
                 return r#"{"status":"error","message":"jsonl 必填"}"#.to_string();
             }
             match memoria_core::tools::imp_exp::import_ns(&state.pool, ns, jsonl, on_conflict) {
-                Ok(report) => serde_json::to_string(&serde_json::json!({
-                    "status": "ok",
-                    "namespace": ns,
-                    "inserted": report.inserted,
-                    "ignored": report.ignored,
-                    "errors": report.errors,
-                }))
-                .unwrap_or_default(),
+                Ok(mut report) => {
+                    // 0.5.8：导入的向量立刻加入运行中的索引，免等定时重启；
+                    // add() 自检会把不可达向量登记进兜底。索引故障不推翻已提交导入。
+                    let entries: Vec<memoria_core::vector::VectorEntry> = report
+                        .vectors
+                        .drain(..)
+                        .map(|(id, vector)| memoria_core::vector::VectorEntry { id, vector })
+                        .collect();
+                    let (indexed, index_error) = if entries.is_empty() {
+                        (0usize, None)
+                    } else {
+                        match state.hnsw.add(&entries) {
+                            Ok(n) => (n, None),
+                            Err(e) => (0usize, Some(e)),
+                        }
+                    };
+                    if let Some(e) = &index_error {
+                        eprintln!(
+                            "[Memoria] WARN: memory_import: {} vectors committed but not indexed: {}",
+                            entries.len(),
+                            e
+                        );
+                    }
+                    // on_conflict=replace 命中已有 id 时 add() 按 id 跳过，索引仍保留旧向量；
+                    // 用 index_skipped_existing 暴露这一边界（不把 status 改成 partial，
+                    // memoria_sync.py 把非 ok 当整批失败）。
+                    let index_skipped_existing = if index_error.is_none() {
+                        Some(entries.len().saturating_sub(indexed))
+                    } else {
+                        None
+                    };
+                    serde_json::to_string(&serde_json::json!({
+                        "status": "ok",
+                        "namespace": ns,
+                        "inserted": report.inserted,
+                        "ignored": report.ignored,
+                        "errors": report.errors,
+                        "skipped_vectors": report.skipped_vectors,
+                        "indexed": indexed,
+                        "index_error": index_error,
+                        "index_skipped_existing": index_skipped_existing,
+                    }))
+                    .unwrap_or_default()
+                }
                 Err(e) => format!(r#"{{"status":"error","message":"{}"}}"#, e),
             }
         }
@@ -3658,6 +3698,8 @@ fn dispatch(
             serde_json::to_string(&serde_json::json!({
                 "status":"ok",
                 "embed": report.soft_checks.iter().find(|c| c.name == "embedding"),
+                "hnsw_audit": state.hnsw.audit_health(),
+                "hype_audit": state.hype_hnsw.audit_health(),
                 "report": report
             }))
             .unwrap_or_default()
@@ -5369,6 +5411,135 @@ mod tests {
             mem_id,
             out
         );
+    }
+
+    /// /health 必须如实暴露 hnsw_audit / hype_audit；未完成也算健康。
+    #[tokio::test]
+    async fn test_health_includes_hnsw_audit_fields() {
+        let state = build_test_state();
+        let body = health_check(axum::extract::State(state.clone())).await.0;
+        assert_ne!(body["status"], "fail", "审计未完成不算健康检查失败: {body}");
+        assert_eq!(body["hnsw_audit"]["status"], "not_run", "health: {body}");
+        assert_eq!(body["hnsw_audit"]["checked"], 0, "health: {body}");
+        assert_eq!(body["hnsw_audit"]["unreachable"], 0, "health: {body}");
+        assert_eq!(body["hype_audit"]["status"], "not_run", "health: {body}");
+
+        let audit = state.hnsw.audit_reachability(128, 2048, 1);
+        assert_eq!(audit.checked, 0);
+        let body2 = health_check(axum::extract::State(state.clone())).await.0;
+        assert_ne!(body2["status"], "fail", "health: {body2}");
+        assert_eq!(body2["hnsw_audit"]["status"], "done", "health: {body2}");
+        assert_eq!(body2["hnsw_audit"]["checked"], 0, "health: {body2}");
+    }
+
+    /// memory_import 带回向量的行必须不加重启就进入运行中的 HNSW 索引。
+    #[test]
+    fn test_dispatch_memory_import_indexes_vectors_live() {
+        use base64::Engine as _;
+        use memoria_core::vector::DIM;
+        let state = build_test_state();
+        let auth = AuthResult {
+            agent_id: "tester".into(),
+            allowed_ns: vec!["agent/import".into()],
+            role: "admin".into(),
+        };
+        let mut vec = vec![0.0f32; DIM];
+        vec[0] = 1.0;
+        let blob: Vec<u8> = vec.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&blob);
+        let jsonl = format!(
+            "{{\"memoria_export\":1}}\n{{\"table\":\"memory_vectors\",\"row\":{{\"id\":\"imp_v1\",\"namespace\":\"agent/import\",\"vector\":\"{b64}\",\"updated_at\":\"2027-01-01 00:00:00\"}}}}\n{{\"table\":\"memory_vectors\",\"row\":{{\"id\":\"imp_bad\",\"namespace\":\"agent/import\",\"vector\":\"not-base64!!!\",\"updated_at\":\"2027-01-01 00:00:00\"}}}}\n"
+        );
+        let mut args = serde_json::Map::new();
+        args.insert("namespace".into(), serde_json::Value::String("agent/import".into()));
+        args.insert("jsonl".into(), serde_json::Value::String(jsonl));
+        let out = dispatch(&state, "memory_import", &args, &auth);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("import returns JSON");
+        assert_eq!(v["status"], "ok", "import 响应: {out}");
+        assert_eq!(v["indexed"], 1, "import 响应: {out}");
+        assert_eq!(v["skipped_vectors"], 1, "import 响应: {out}");
+        assert_eq!(v["index_skipped_existing"], 0, "import 响应: {out}");
+        assert!(v["index_error"].is_null(), "import 响应: {out}");
+        // 坏行不得把 status 改成 partial —— memoria_sync.py 依赖 status == "ok"
+        assert_eq!(v["status"], "ok", "import 响应: {out}");
+        assert!(
+            v["errors"]
+                .as_array()
+                .map(|e| !e.is_empty())
+                .unwrap_or(false),
+            "坏向量行应计入 errors 而不让导入失败: {out}"
+        );
+        let hits = state.hnsw.search_with_ef(&vec, 1, 128).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "imp_v1");
+        assert!(hits[0].1 < 1e-6, "导入向量距离应为 0: {hits:?}");
+    }
+
+    /// on_conflict=replace 命中已有 id 时，HNSW 按 id 去重保留旧向量；
+    /// 响应须用 index_skipped_existing 暴露这一已知边界，status 仍为 ok。
+    #[test]
+    fn test_dispatch_memory_import_replace_reports_index_skipped_existing() {
+        use base64::Engine as _;
+        use memoria_core::vector::DIM;
+        let state = build_test_state();
+        let auth = AuthResult {
+            agent_id: "tester".into(),
+            allowed_ns: vec!["agent/import".into()],
+            role: "admin".into(),
+        };
+        let mut v1 = vec![0.0f32; DIM];
+        v1[0] = 1.0;
+        let mut v2 = vec![0.0f32; DIM];
+        v2[1] = 1.0;
+        let b64 = |v: &[f32]| {
+            let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            base64::engine::general_purpose::STANDARD.encode(&blob)
+        };
+        let line = |b: &str| {
+            format!("{{\"table\":\"memory_vectors\",\"row\":{{\"id\":\"rep_v1\",\"namespace\":\"agent/import\",\"vector\":\"{b}\",\"updated_at\":\"2027-01-01 00:00:00\"}}}}")
+        };
+        let mut args = serde_json::Map::new();
+        args.insert("namespace".into(), serde_json::Value::String("agent/import".into()));
+        args.insert("jsonl".into(), serde_json::Value::String(format!("{{\"memoria_export\":1}}\n{}\n", line(&b64(&v1)))));
+        let out1 = dispatch(&state, "memory_import", &args, &auth);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&out1).unwrap()["indexed"], 1);
+
+        args.insert("on_conflict".into(), serde_json::Value::String("replace".into()));
+        args.insert("jsonl".into(), serde_json::Value::String(format!("{{\"memoria_export\":1}}\n{}\n", line(&b64(&v2)))));
+        let out2 = dispatch(&state, "memory_import", &args, &auth);
+        let v: serde_json::Value = serde_json::from_str(&out2).expect("replace returns JSON");
+        assert_eq!(v["status"], "ok", "import 响应: {out2}");
+        assert_eq!(v["inserted"], 1, "import 响应: {out2}");
+        assert_eq!(v["indexed"], 0, "import 响应: {out2}");
+        assert_eq!(v["index_skipped_existing"], 1, "import 响应: {out2}");
+        assert!(v["index_error"].is_null(), "import 响应: {out2}");
+    }
+
+    /// N1：成功 memory_health 输出不得含 "error" 子串，否则外层审计把 allowed 记成 0。
+    #[test]
+    fn test_dispatch_memory_health_has_no_error_key() {
+        let state = build_test_state();
+        let auth = AuthResult {
+            agent_id: "admin".into(),
+            allowed_ns: vec!["*".into()],
+            role: "admin".into(),
+        };
+        let out = dispatch(&state, "memory_health", &serde_json::Map::new(), &auth);
+        assert!(
+            !out.contains(r#""error""#),
+            "成功 memory_health 不得含 error 键（否则 allowed=0）: {out}"
+        );
+        assert_eq!(state.hnsw.audit_health()["status"], "not_run", "{out}");
+    }
+
+    /// N1：审计 Failed 状态时 /health 必须如实带 error 字段。
+    #[tokio::test]
+    async fn test_health_route_failed_audit_exposes_error() {
+        let state = build_test_state();
+        state.hnsw.audit_failed("probe boom");
+        let body = health_check(axum::extract::State(state.clone())).await.0;
+        assert_eq!(body["hnsw_audit"]["status"], "failed", "health: {body}");
+        assert_eq!(body["hnsw_audit"]["error"], "probe boom", "health: {body}");
     }
 }
 

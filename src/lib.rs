@@ -101,13 +101,34 @@ impl MemoriaEngine {
         // （构建降级）时由 helper 的 WARN 覆盖——此处不重复。
         let _ = hype_count;
 
-        Ok(Self {
+        let engine = Self {
             db_path: db_path.to_string(),
             pool: Arc::new(pool),
             hnsw,
             hype_hnsw,
             query_cache: QueryCache::new(),
-        })
+        };
+        // 0.5.8：库入口同步审计（小索引/测试很快）；与 main.rs 共用索引构造期 env 配置，
+        // 不再重读 env（避免与构造期配置分叉）。服务入口走后台线程以免阻塞启动（见 main.rs）。
+        engine.audit_reachability();
+        Ok(engine)
+    }
+
+    /// 手动重跑可达性自检（内容索引 + 非空 HyPE 索引），返回两次审计结果。
+    /// 使用各索引构造期解析的 probe/confirm ef 与线程数；`MEMORIA_HNSW_AUDIT=0` 时跳过。
+    pub fn audit_reachability(
+        &self,
+    ) -> (
+        vector::hnsw::ReachAudit,
+        Option<vector::hnsw::ReachAudit>,
+    ) {
+        let content = self.hnsw.audit_reachability_default();
+        let hype = if self.hype_hnsw.len() > 0 {
+            Some(self.hype_hnsw.audit_reachability_default())
+        } else {
+            None
+        };
+        (content, hype)
     }
 
     /// #R50 maintainability/medium：**运行时刷新 HyPE 索引**——hype_hnsw 是构造时
@@ -163,6 +184,17 @@ impl MemoriaEngine {
             );
         }
         let count = fresh.len();
+        // 0.5.8：新装的 HyPE 索引先跑可达性审计再 swap，
+        // 否则刷新后不可达问句向量永久搜不到且 /health 退回 not_run。
+        let a = fresh.audit_reachability_default();
+        // #R65 / N5：count==0（空表）不打审计行，避免周期刷新刷屏
+        if count > 0 && fresh.audit_config().enabled {
+            let cfg = fresh.audit_config();
+            println!(
+                "[Memoria] HYPE HNSW reachability audit: checked={} probe_misses={} unreachable={} probe_ef={} confirm_ef={} elapsed_ms={}",
+                a.checked, a.probe_misses, a.unreachable, cfg.probe_ef, cfg.confirm_ef, a.elapsed_ms
+            );
+        }
         self.hype_hnsw = fresh;
         // #R65 maintainability/low：count==0 不打印（构造路径同款纪律 #R58——
         // 空表周期刷新刷屏）。
@@ -781,5 +813,40 @@ mod python {
         m.add_class::<PyEngine>()?;
         m.add("__version__", env!("MEMORIA_BUILD_VERSION"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reachability_tests {
+    use super::*;
+
+    /// P1-B：HyPE 运行时刷新（含 Python 两阶段 build/swap）装上的新索引必须完成可达性审计，
+    /// 否则不可达问句向量永久搜不到且 /health 退回 not_run。
+    #[test]
+    fn hype_refresh_runs_reachability_audit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("hype_audit.db");
+        let mut engine = MemoriaEngine::new(db.to_str().unwrap()).expect("engine");
+        let mut v = vec![0.0f32; vector::DIM];
+        v[0] = 1.0;
+        let blob = vector::persist::encode_vector(&v);
+        {
+            let conn = engine.pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO memory_hype_vectors (id, namespace, question, vector) VALUES (?1,'agent/test','q1',?2)",
+                rusqlite::params!["hype_1", blob],
+            )
+            .unwrap();
+        }
+        assert_eq!(engine.refresh_hype_index().unwrap(), 1);
+        assert_eq!(engine.hype_hnsw.len(), 1);
+        assert!(
+            matches!(
+                engine.hype_hnsw.audit_status(),
+                vector::hnsw::AuditStatus::Done(_)
+            ),
+            "刷新后 HyPE 审计状态应为 Done，实际 {:?}",
+            engine.hype_hnsw.audit_status()
+        );
     }
 }

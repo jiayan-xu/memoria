@@ -296,3 +296,68 @@ fn import_export_without_confirm_status_writes_null() {
         .unwrap();
     assert_eq!(got, None, "缺键时应写 NULL");
 }
+
+/// import_ns 必须带回本次实际 INSERT 的向量（供调用方加入运行中 HNSW），
+/// 重复导入被 IGNORE 的行不得再带回；坏 base64 记 errors 但不让导入失败。
+#[test]
+fn import_reports_only_newly_inserted_vectors() {
+    use base64::Engine as _;
+    use memoria_core::vector::DIM;
+
+    let mut v = vec![0.0f32; DIM];
+    v[0] = 1.0;
+    let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&blob);
+    let line = format!(
+        "{{\"table\":\"memory_vectors\",\"row\":{{\"id\":\"vec_ok\",\"namespace\":\"acme\",\"vector\":\"{b64}\",\"updated_at\":\"2027-01-01 00:00:00\"}}}}"
+    );
+    let bad = "{\"table\":\"memory_vectors\",\"row\":{\"id\":\"vec_bad\",\"namespace\":\"acme\",\"vector\":\"%%%not_base64%%%\",\"updated_at\":\"2027-01-01 00:00:00\"}}";
+    let jsonl = format!("{{\"memoria_export\":1}}\n{line}\n{bad}\n");
+
+    let (e2, _db2) = temp_engine("vec2");
+    let r1 = import_ns(&e2.pool, "acme", &jsonl, OnConflict::Ignore).unwrap();
+    assert_eq!(r1.inserted, 1);
+    assert_eq!(r1.vectors.len(), 1, "只带回实际插入的向量: {:?}", r1.errors);
+    assert_eq!(r1.vectors[0].0, "vec_ok");
+    assert_eq!(r1.vectors[0].1, v);
+    assert_eq!(r1.errors.len(), 1, "坏 base64 应记一条 errors: {:?}", r1.errors);
+    assert_eq!(r1.skipped_vectors, 1, "坏向量行应计入 skipped_vectors");
+
+    let jsonl_good = format!("{{\"memoria_export\":1}}\n{line}\n");
+    let r2 = import_ns(&e2.pool, "acme", &jsonl_good, OnConflict::Ignore).unwrap();
+    assert_eq!(r2.ignored, 1);
+    assert_eq!(r2.skipped_vectors, 0, "重复导入的 ignored 行不是坏向量");
+    assert!(r2.vectors.is_empty(), "重复导入的 ignored 行不应再带回向量");
+}
+
+/// N6：零向量落库后会被 insert_entries 当退化向量跳过，却会被误报成
+/// index_skipped_existing；import_ns 必须与 insert_entries 同口径拒绝零向量。
+#[test]
+fn import_rejects_zero_vectors_consistently_with_index() {
+    use base64::Engine as _;
+    use memoria_core::vector::DIM;
+
+    let mut good = vec![0.0f32; DIM];
+    good[0] = 1.0;
+    let good_b64 = base64::engine::general_purpose::STANDARD.encode(
+        &good.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+    );
+    let zero_b64 = base64::engine::general_purpose::STANDARD.encode(
+        &vec![0.0f32; DIM].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+    );
+    let line = |id: &str, b64: &str| {
+        format!("{{\"table\":\"memory_vectors\",\"row\":{{\"id\":\"{id}\",\"namespace\":\"acme\",\"vector\":\"{b64}\",\"updated_at\":\"2027-01-01 00:00:00\"}}}}")
+    };
+    let jsonl = format!(
+        "{{\"memoria_export\":1}}\n{}\n{}\n",
+        line("v_good", &good_b64),
+        line("v_zero", &zero_b64)
+    );
+    let (e, _db) = temp_engine("zero_vec");
+    let r = import_ns(&e.pool, "acme", &jsonl, OnConflict::Ignore).unwrap();
+    assert_eq!(r.inserted, 1, "零向量不得落库: {:?}", r.errors);
+    assert_eq!(r.vectors.len(), 1);
+    assert_eq!(r.vectors[0].0, "v_good");
+    assert_eq!(r.skipped_vectors, 1, "零向量应计入 skipped_vectors");
+    assert_eq!(r.errors.len(), 1, "零向量应记一条 errors: {:?}", r.errors);
+}

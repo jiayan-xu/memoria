@@ -380,6 +380,46 @@ fn main() {
         auth_db_path: auth_db_path.clone(),
         audit_tx,
     });
+
+    // 0.5.8：HNSW 可达性自检在后台进行，不阻塞启动与服务。
+    // 固定种子的 hnsw_rs 层级抽样随插入顺序变化，邻居表满时会挤掉远点（无入边），
+    // 审计把这类向量登记进精确兜底通道；审计完成前的短窗口内它们仍搜不到。
+    // 配置取索引构造期 env 快照（不重读 env）；spawn 失败或线程 panic 都落 AuditStatus::Failed。
+    let audit_cfg = state.hnsw.audit_config();
+    if audit_cfg.enabled {
+        let content_hnsw = state.hnsw.clone();
+        let hype_hnsw = state.hype_hnsw.clone();
+        let launched = std::thread::Builder::new()
+            .name("hnsw-reach-audit".into())
+            .spawn(move || {
+                // N2：两段各自 catch_unwind，HyPE 段 panic 只置 hype_hnsw 为 Failed，
+                // 不覆写已完成的内容索引状态；每段 println! 也在其自身 catch 范围内。
+                let content = content_hnsw.clone();
+                run_audit_stage(&content_hnsw, "HNSW", move || {
+                    let a = content.audit_reachability_default();
+                    println!(
+                        "[Memoria] HNSW reachability audit: checked={} probe_misses={} unreachable={} probe_ef={} confirm_ef={} elapsed_ms={}",
+                        a.checked, a.probe_misses, a.unreachable,
+                        audit_cfg.probe_ef, audit_cfg.confirm_ef, a.elapsed_ms
+                    );
+                });
+                if hype_hnsw.len() > 0 {
+                    let hype = hype_hnsw.clone();
+                    run_audit_stage(&hype_hnsw, "HYPE", move || {
+                        let b = hype.audit_reachability_default();
+                        println!(
+                            "[Memoria] HYPE HNSW reachability audit: checked={} probe_misses={} unreachable={} probe_ef={} confirm_ef={} elapsed_ms={}",
+                            b.checked, b.probe_misses, b.unreachable,
+                            audit_cfg.probe_ef, audit_cfg.confirm_ef, b.elapsed_ms
+                        );
+                    });
+                }
+            });
+        if let Err(e) = launched {
+            state.hnsw.audit_failed(&format!("audit thread spawn failed: {e}"));
+        }
+    }
+
     let mut app = mcp_server::build_app(state.clone());
 
     // ── Web API 路由（替换 Python /stats /graph /decay_timeline）──
@@ -677,6 +717,24 @@ fn is_process_alive(pid: u32) -> bool {
     true
 }
 
+/// N2：单个审计段的 panic 隔离——只把该段所属索引置 Failed，避免覆写其它索引状态。
+fn run_audit_stage<F: FnOnce()>(
+    index: &std::sync::Arc<memoria_core::vector::HnswIndex>,
+    stage: &str,
+    f: F,
+) {
+    if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        let msg = match p.downcast_ref::<&str>() {
+            Some(s) => (*s).to_string(),
+            None => match p.downcast_ref::<String>() {
+                Some(s) => s.clone(),
+                None => "unknown panic".to_string(),
+            },
+        };
+        index.audit_failed(&format!("{stage} audit thread panicked: {msg}"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,5 +785,28 @@ mod tests {
         drop(f1);
         let _ = std::fs::remove_file(single_writer_lock_path(&db_s));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// N2：HyPE 审计段 panic 只能把 hype 索引置 Failed，不得覆写已 Done 的内容索引。
+    #[test]
+    fn test_hype_audit_panic_does_not_overwrite_content_status() {
+        use memoria_core::vector::hnsw::AuditStatus;
+        use memoria_core::vector::HnswIndex;
+        let content = std::sync::Arc::new(HnswIndex::new());
+        let hype = std::sync::Arc::new(HnswIndex::new());
+        let _ = content.audit_reachability_default();
+        assert!(matches!(content.audit_status(), AuditStatus::Done(_)));
+
+        run_audit_stage(&hype, "HYPE", || panic!("hype boom"));
+        assert!(
+            matches!(content.audit_status(), AuditStatus::Done(_)),
+            "内容索引状态被 HyPE panic 覆写: {:?}",
+            content.audit_status()
+        );
+        assert!(
+            matches!(hype.audit_status(), AuditStatus::Failed(ref e) if e.contains("hype boom")),
+            "HyPE 索引应置 Failed: {:?}",
+            hype.audit_status()
+        );
     }
 }
