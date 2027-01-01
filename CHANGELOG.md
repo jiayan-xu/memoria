@@ -1,5 +1,23 @@
 # 演进日志 / CHANGELOG
 
+## 2027-01-01 — v0.5.7：软信号排除拒收行与文档块
+
+### 问题
+- `temporal_search` / `importance_search` / `category_search` 三条软信号 SQL 此前只按 namespace 取行，缺少现行状态过滤：`confirm_status='rejected'` 的拒收行照样进入 `ORDER BY created_at DESC LIMIT ?`（`fts_limit = max_results×3`，默认仅 30 行）并占掉名额；虽在 `hybrid.rs` 后置可见性过滤中被剔除，但名额已浪费（生产命名空间 `org/cs-pufa-2nd-thermal/dept/gufei` 98 行中 54 行拒收，30 个时间窗口名额被占 15 个，44 个现行块有 29 个拿不到时间分）。
+- 文档块（`memory_type='document'`）同样参与软信号。制度、手册类分块无新旧/重要之分，且 temporal 分含 `last_recalled` 项、每次检索后被 `record_recall_access` 刷新，导致同一份数据的排名随检索历史漂移（同实例相隔 40 秒连跑两遍 24 题，9 题前十顺序不同），语义第 1 的金标块被压到第 7 至 9 名。
+
+### 修复
+- 在 `src/search/mod.rs` 定义两段共享谓词 `SOFT_SIGNAL_VISIBLE_PREDICATE`（`(confirm_status IS NULL OR confirm_status = 'active' OR (? AND confirm_status = 'pending'))`，与 `hybrid.rs` 后置过滤口径一致）与 `SOFT_SIGNAL_NON_DOCUMENT_PREDICATE`（`(memory_type IS NULL OR memory_type <> 'document')`），三条软信号 SQL 统一引用，布尔值经 rusqlite `params!` 绑定。
+- 三个函数新增 `include_pending: bool` 参数，`hybrid_search_reported` 把已有的 `include_pending` 透传；`record_recall_access`、权重、第二阶段重排、hnsw/semantic 均未改动。
+- 文档判定用 `memory_type` 而非 `parent_id`（生产库有 12 行 entity/preference/relation 记忆带 `parent_id`，并非文档块）。
+
+### 行为变化
+- 含拒收行的普通记忆命名空间会释放软信号名额，此前拿不到时间/重要度/类别分的现行记忆重新参与排名；`pending` 行仅在 `include_pending=true` 时参与软信号，`rejected` 行永不参与。
+- 文档型命名空间（全为 `memory_type='document'`）不再参与时间/重要度/类别软信号，排名不再随 `last_recalled` 刷新漂移；主通道 keyword/semantic 及后置可见性过滤不变。
+
+### 测试
+- 新增 `src/search/mod.rs::soft_signal_tests`：三行同命名空间（现行最早 / rejected 最新 / document 次新）在 `limit=1` 下三路软信号均返回现行行；`include_pending=false/true` 门控三路一致。
+
 ## 2026-12-31 — v0.5.6：文档级删除接口 DELETE /api/documents?id=
 
 ### 新增
