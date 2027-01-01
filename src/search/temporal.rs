@@ -4,49 +4,57 @@
 use crate::storage::SqlitePool;
 
 use super::keyword::SignalResult;
+use super::{SOFT_SIGNAL_NON_DOCUMENT_PREDICATE, SOFT_SIGNAL_VISIBLE_PREDICATE};
 
 /// Temporal signal: rank by recency + importance × decay.
 pub fn temporal_search(
     pool: &SqlitePool,
     namespace: &str,
     limit: u32,
+    include_pending: bool,
 ) -> Result<Vec<SignalResult>, String> {
     let conn = pool.get().map_err(|e| format!("pool: {}", e))?;
 
-    let sql = "
+    let sql = format!(
+        "
         SELECT rowid, id, content, created_at, last_recalled, importance,
                decay_factor, recall_count, tier, confidence
         FROM memories
-        WHERE namespace = ?
+        WHERE namespace = ? AND {} AND {}
         ORDER BY created_at DESC
-        LIMIT ?";
+        LIMIT ?",
+        SOFT_SIGNAL_VISIBLE_PREDICATE, SOFT_SIGNAL_NON_DOCUMENT_PREDICATE
+    );
 
-    let mut stmt = conn.prepare(sql).map_err(|e| format!("prepare: {}", e))?;
+    let mut stmt = conn.prepare(&sql).map_err(|e| format!("prepare: {}", e))?;
     let rows = stmt
-        .query_map(rusqlite::params![namespace, limit], |row| {
-            let created: Option<String> = row.get(3)?;
-            let recalled: Option<String> = row.get(4)?;
-            let importance: f64 = row.get::<_, f64>(5).unwrap_or(3.0);
-            let decay: f64 = row.get::<_, f64>(6).unwrap_or(1.0);
-            let recall_count: f64 = row.get::<_, f64>(7).unwrap_or(0.0);
+        .query_map(
+            rusqlite::params![namespace, include_pending, limit],
+            |row| {
+                let created: Option<String> = row.get(3)?;
+                let recalled: Option<String> = row.get(4)?;
+                let importance: f64 = row.get::<_, f64>(5).unwrap_or(3.0);
+                let decay: f64 = row.get::<_, f64>(6).unwrap_or(1.0);
+                let recall_count: f64 = row.get::<_, f64>(7).unwrap_or(0.0);
 
-            // Calculate temporal score: recency + recall recency + recall frequency
-            let days_since = days_ago(&created).unwrap_or(30.0);
-            let days_recalled = days_ago(&recalled).unwrap_or(days_since);
+                // Calculate temporal score: recency + recall recency + recall frequency
+                let days_since = days_ago(&created).unwrap_or(30.0);
+                let days_recalled = days_ago(&recalled).unwrap_or(days_since);
 
-            let imp_norm = importance / 3.0;
-            let ts = ((1.0 / (1.0 + days_since * 0.5)) + (1.0 / (1.0 + days_recalled * 0.3)))
-                * imp_norm
-                * decay;
-            let ts = ts * (1.0 + recall_count * 0.1); // recall frequency bonus
+                let imp_norm = importance / 3.0;
+                let ts = ((1.0 / (1.0 + days_since * 0.5)) + (1.0 / (1.0 + days_recalled * 0.3)))
+                    * imp_norm
+                    * decay;
+                let ts = ts * (1.0 + recall_count * 0.1); // recall frequency bonus
 
-            Ok(SignalResult {
-                memory_id: row.get::<_, String>(1)?,
-                content: row.get::<_, String>(2)?,
-                score: ts,
-                source: "temporal_recency".to_string(),
-            })
-        })
+                Ok(SignalResult {
+                    memory_id: row.get::<_, String>(1)?,
+                    content: row.get::<_, String>(2)?,
+                    score: ts,
+                    source: "temporal_recency".to_string(),
+                })
+            },
+        )
         .map_err(|e| format!("query: {}", e))?;
 
     let mut results: Vec<SignalResult> = rows.flatten().collect();

@@ -183,7 +183,8 @@ pub fn hybrid_search_reported(
     }
 
     // S3: Temporal (recency bias)
-    if let Ok(temp) = search::temporal::temporal_search(pool, namespace, fts_limit) {
+    if let Ok(temp) = search::temporal::temporal_search(pool, namespace, fts_limit, include_pending)
+    {
         if !temp.is_empty() {
             signals.push(temp);
             weights.push(w_temporal);
@@ -192,7 +193,9 @@ pub fn hybrid_search_reported(
     }
 
     // S4: Importance (recall count + decay)
-    if let Ok(imp) = search::importance::importance_search(pool, namespace, fts_limit) {
+    if let Ok(imp) =
+        search::importance::importance_search(pool, namespace, fts_limit, include_pending)
+    {
         if !imp.is_empty() {
             signals.push(imp);
             weights.push(w_importance);
@@ -201,7 +204,9 @@ pub fn hybrid_search_reported(
     }
 
     // S5: Category (query intent match)
-    if let Ok(cat) = search::importance::category_search(pool, query, namespace, max_results) {
+    if let Ok(cat) =
+        search::importance::category_search(pool, query, namespace, max_results, include_pending)
+    {
         if !cat.is_empty() {
             signals.push(cat);
             weights.push(w_category);
