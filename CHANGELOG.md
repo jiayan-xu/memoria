@@ -9,7 +9,7 @@
 ### 修复
 - 在 `src/search/mod.rs` 定义两段共享谓词 `SOFT_SIGNAL_VISIBLE_PREDICATE`（`(confirm_status IS NULL OR confirm_status = 'active' OR (? AND confirm_status = 'pending'))`，confirm_status 口径与后置过滤一致）与 `SOFT_SIGNAL_NON_DOCUMENT_PREDICATE`（`(memory_type IS NULL OR memory_type <> 'document')`），三条软信号 SQL 统一引用，布尔值经 rusqlite `params!` 绑定。被取代行（`superseded_by`）与有效区间（`valid_from` / `valid_to`）仍由后置过滤兜底、未前置到名额预筛。
 - 三个函数新增 `include_pending: bool` 参数，`hybrid_search_reported` 把已有的 `include_pending` 透传；`record_recall_access`、权重、hnsw/semantic 均未改动。
-- 文档判定用 `memory_type` 而非 `parent_id`（生产库有 12 行 entity/preference/relation 记忆带 `parent_id`，并非文档块）。
+- 文档判定用 `memory_type` 而非 `parent_id`（生产库另有十余行 entity/preference/relation/declarative 记忆带 `parent_id`，并非文档块）。
 - 文档块在二阶段重排按未召回计分（`freq_n=0`、`recency_n=0.5`），频率/新鲜度分量不再随召回历史变化；`FusedResult` 的 `access_count` / `last_recalled` 仍照常填充并返回给客户端。
 
 ### 行为变化
@@ -17,7 +17,11 @@
 - 文档型命名空间（全为 `memory_type='document'`）不再参与时间/重要度/类别软信号，排名不再随 `last_recalled` 刷新漂移；主通道 keyword/semantic 及后置可见性过滤不变。
 
 ### 测试
-- 新增 `src/search/mod.rs::soft_signal_tests`：三行同命名空间（现行最早 / rejected 最新 / document 次新）在 `limit=1` 下三路软信号均返回现行行；`include_pending=false/true` 门控三路一致。
+- 新增 `src/search/mod.rs::soft_signal_tests`：三行同命名空间（现行最早 / rejected 最新 / document 次新）在 `limit=1` 下三路软信号均返回现行行；`include_pending=false/true` 门控三路一致，夹具另含 rejected 与 document 行，放行待确认行时（`include_pending=true`、`limit=10`）三路都只返回 pending 与 active 行。
+- 新增 `src/search/hybrid.rs::tests`：`two_stage_rerank_ignores_f1b_for_document_results`（文档块带不带召回历史同分，普通记忆仍吃频率/新鲜度分量）；`document_ranking_is_stable_across_recall_access`（内存库里同一查询连跑两遍、中间模拟 `record_recall_access` 回写，文档块的名次与分数不变）。
+
+### 已知边界
+- 文档判定依赖 `memory_type`。`memory_export` / `memory_import` 只传递 `confirm_status`、不传递 `memory_type` 与 `parent_id`（见 `src/tools/imp_exp.rs`），经主备同步过来的文档块在备库上 `memory_type` 为空，本修复对它们不生效，需另行回填或让同步带上这两列。
 
 ## 2026-12-31 — v0.5.6：文档级删除接口 DELETE /api/documents?id=
 
