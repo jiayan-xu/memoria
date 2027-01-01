@@ -426,7 +426,14 @@ pub fn hybrid_search_reported(
     // 第一阶=RRF 位置融合（rrf_merge 完成）；第二阶=对候选池用
     // 归一化 RRF + 原始 cosine(sem_cos) + 原始 BM25(kw_bm25) 混合重排，显著降误召。
     // cooccur/text_signals 加成已折入 rrf_score，归一化后相对序保留，不丢前序成果。
-    two_stage_rerank(&mut unique, rrf_w, sem_w, kw_w, rrf_theoretical_max);
+    two_stage_rerank(
+        &mut unique,
+        rrf_w,
+        sem_w,
+        kw_w,
+        rrf_theoretical_max,
+        &std::collections::HashSet::new(),
+    );
 
     // 主通道保底（P0 召回修复，2026-07-26）：semantic/keyword 是核心召回通道，
     // 但 rrf_merge 把 temporal/importance/category 也作平等召回通道累加，而这三个软信号
@@ -527,6 +534,7 @@ fn two_stage_rerank(
     w_sem: f64,
     w_kw: f64,
     rrf_theoretical_max: f64,
+    _document_ids: &std::collections::HashSet<String>,
 ) {
     if results.is_empty() {
         return;
@@ -652,5 +660,144 @@ fn env_u32(key: &str, default: u32) -> u32 {
     match std::env::var(key) {
         Ok(v) => v.trim().parse::<u32>().unwrap_or(default),
         Err(_) => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{
+        SqlitePool, create_pool, init_core_tables, migrate_extract_fields, migrate_phasea_p1,
+    };
+
+    fn test_pool(tag: &str) -> SqlitePool {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let db = format!(
+            "file:memoria_hybrid_f1b_{tag}_{}_{}?mode=memory&cache=shared",
+            std::process::id(),
+            seq
+        );
+        let pool = create_pool(&db, 4).expect("pool");
+        init_core_tables(&pool).expect("core tables");
+        migrate_extract_fields(&pool).expect("extract fields");
+        migrate_phasea_p1(&pool).expect("phasea p1");
+        pool
+    }
+
+    fn mk_result(id: &str, access_count: i64, last_recalled: Option<String>) -> FusedResult {
+        FusedResult {
+            memory_id: id.into(),
+            rrf_score: 0.5,
+            source: "test".into(),
+            access_count,
+            last_recalled,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn two_stage_rerank_ignores_f1b_for_document_results() {
+        let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let doc_ids: std::collections::HashSet<String> = ["doc-cold", "doc-recalled"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        let mut doc = vec![
+            mk_result("doc-cold", 0, None),
+            mk_result("doc-recalled", 7, Some(now.clone())),
+        ];
+        two_stage_rerank(&mut doc, 0.3, 0.2, 0.5, 0.06, &doc_ids);
+        assert!(
+            (doc[0].rrf_score - doc[1].rrf_score).abs() < 1e-12,
+            "文档块按从未被召回计分，两条应同分：{} vs {}",
+            doc[0].rrf_score,
+            doc[1].rrf_score
+        );
+
+        let mut normal = vec![
+            mk_result("m-cold", 0, None),
+            mk_result("m-recalled", 7, Some(now)),
+        ];
+        two_stage_rerank(
+            &mut normal,
+            0.3,
+            0.2,
+            0.5,
+            0.06,
+            &std::collections::HashSet::new(),
+        );
+        assert!(
+            normal[0].memory_id == "m-recalled"
+                && (normal[0].rrf_score - normal[1].rrf_score).abs() > 1e-6,
+            "普通记忆仍应吃 F1b：{} vs {}",
+            normal[0].rrf_score,
+            normal[1].rrf_score
+        );
+    }
+
+    #[test]
+    fn document_ranking_is_stable_across_recall_access() {
+        let pool = test_pool("doc-f1b");
+        {
+            let conn = pool.get().unwrap();
+            for id in ["doc-a", "doc-b"] {
+                conn.execute(
+                    "INSERT INTO memories(id, namespace, content, category, tier, importance, \
+                     decay_factor, created_at, valid_from, confirm_status, memory_type) \
+                     VALUES(?1, 'ns', ?2, 'fact', 'hot', 3, 1.0, '2026-01-01T00:00:00', \
+                     '2026-01-01T00:00:00', 'active', 'document')",
+                    rusqlite::params![id, format!("锅炉运行规程条款 {id}")],
+                )
+                .unwrap();
+            }
+        }
+        let query = "锅炉运行规程";
+        let (first, _) = hybrid_search_reported(
+            &pool,
+            query,
+            "ns",
+            1,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(first.len(), 1, "keyword 通道应召回文档块");
+        let first_id = first[0].memory_id.clone();
+        // 模拟 record_recall_access 对返回 id 的回写（不区分 memory_type）
+        let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        pool.get()
+            .unwrap()
+            .execute(
+                "UPDATE memories SET access_count = access_count + 1, last_recalled = ? WHERE id = ?",
+                rusqlite::params![now, first_id],
+            )
+            .unwrap();
+        let (second, _) = hybrid_search_reported(
+            &pool,
+            query,
+            "ns",
+            1,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].memory_id, first_id, "召回回写不得改变文档块排序");
+        assert!(
+            (second[0].rrf_score - first[0].rrf_score).abs() < 1e-12,
+            "召回回写不得改变文档块分数：{} vs {}",
+            first[0].rrf_score,
+            second[0].rrf_score
+        );
     }
 }

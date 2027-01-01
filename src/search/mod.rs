@@ -149,6 +149,22 @@ mod soft_signal_tests {
         );
         insert(
             &pool,
+            "m-rejected",
+            "2027-02-01T00:00:00",
+            100,
+            Some("rejected"),
+            None,
+        );
+        insert(
+            &pool,
+            "m-document",
+            "2027-01-02T00:00:00",
+            90,
+            Some("active"),
+            Some("document"),
+        );
+        insert(
+            &pool,
             "m-active",
             "2020-01-01T00:00:00",
             3,
@@ -175,6 +191,34 @@ mod soft_signal_tests {
                 importance::category_search(&pool, "事实", "ns", 1, include_pending).unwrap();
             assert_eq!(category.len(), 1);
             assert_eq!(category[0].memory_id, expected, "category");
+
+            // 放行 pending 不得顺带放行 rejected / document；limit=10 下全量核对。
+            let expected_all: Vec<String> = if include_pending {
+                vec!["m-pending", "m-active"]
+            } else {
+                vec!["m-active"]
+            }
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+            let ids = |rows: Vec<crate::search::SignalResult>| {
+                rows.into_iter().map(|r| r.memory_id).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                ids(temporal::temporal_search(&pool, "ns", 10, include_pending).unwrap()),
+                expected_all,
+                "temporal 全量"
+            );
+            assert_eq!(
+                ids(importance::importance_search(&pool, "ns", 10, include_pending).unwrap()),
+                expected_all,
+                "importance 全量"
+            );
+            assert_eq!(
+                ids(importance::category_search(&pool, "事实", "ns", 10, include_pending).unwrap()),
+                expected_all,
+                "category 全量"
+            );
         }
     }
 }
