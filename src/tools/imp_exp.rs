@@ -38,6 +38,10 @@ pub struct ImportReport {
     pub errors: Vec<String>,
     /// 每张表的 (inserted, ignored)
     pub per_table: std::collections::HashMap<String, (u64, u64)>,
+    /// 本次实际插入的 `memory_vectors` 行（id, f32 向量），供调用方加入运行中的 HNSW
+    pub vectors: Vec<(String, Vec<f32>)>,
+    /// 坏向量行计数（缺 id / 缺 vector / base64 坏 / 维度错 / 非有限 / 零向量）
+    pub skipped_vectors: usize,
 }
 
 /// 表导出规格（列顺序必须稳定，导入按同序反解）
@@ -343,6 +347,65 @@ pub fn import_ns(
             continue;
         }
 
+        // 0.5.8：memory_vectors 的 base64/维度在 INSERT 前校验——坏行跳过并记 errors，
+        // 不让 INSERT OR IGNORE 把约束违例静默吞成 ignored；同时留存 (id, f32 向量)
+        // 供本次实际插入成功后回传调用方加入运行中 HNSW。其余表零额外解码开销。
+        let vector_for_index: Option<(String, Vec<f32>)> = if table == "memory_vectors" {
+            let id = match row.get("id").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => {
+                    report.skipped_vectors += 1;
+                    report
+                        .errors
+                        .push(format!("line {} memory_vectors missing id", i + 2));
+                    continue;
+                }
+            };
+            match row.get("vector").and_then(|v| v.as_str()) {
+                Some(b64) => match B64.decode(b64) {
+                    Ok(b) => {
+                        let v = crate::vector::persist::decode_vector(&b);
+                        // N6：口径与 HnswIndex::insert_entries 一致——维度错、非有限、零范数都拒绝，
+                        // 否则零向量落库后被索引跳过、却被响应误报成 index_skipped_existing。
+                        let norm_sq: f32 = v.iter().map(|x| x * x).sum();
+                        if v.len() != crate::vector::DIM
+                            || !v.iter().all(|x| x.is_finite())
+                            || !norm_sq.is_finite()
+                            || norm_sq == 0.0
+                        {
+                            report.skipped_vectors += 1;
+                            report.errors.push(format!(
+                                "line {} memory_vectors invalid vector (dim={}, norm_sq={})",
+                                i + 2,
+                                v.len(),
+                                norm_sq
+                            ));
+                            continue;
+                        }
+                        Some((id, v))
+                    }
+                    Err(e) => {
+                        report.skipped_vectors += 1;
+                        report.errors.push(format!(
+                            "line {} memory_vectors decode vector: {}",
+                            i + 2,
+                            e
+                        ));
+                        continue;
+                    }
+                },
+                None => {
+                    report.skipped_vectors += 1;
+                    report
+                        .errors
+                        .push(format!("line {} memory_vectors missing vector", i + 2));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
         let values = json_row_to_values(spec, row);
         let cols_csv = spec.columns.join(",");
         let ph = vec!["?"; spec.columns.len()].join(",");
@@ -364,6 +427,10 @@ pub fn import_ns(
                         .entry(table.to_string())
                         .or_insert((0, 0))
                         .0 += 1;
+                    // 仅带回本次实际插入的向量（IGNORE 命中的重复行不带回）
+                    if let Some((id, v)) = vector_for_index {
+                        report.vectors.push((id, v));
+                    }
                 }
             }
             Err(e) => {

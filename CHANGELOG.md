@@ -1,5 +1,37 @@
 # 演进日志 / CHANGELOG
 
+## 2027-01-01 — v0.5.8：HNSW 可达性自检 + 精确兜底通道
+
+### 问题
+- `patches/hnsw_rs` 的层级随机数是固定种子（`StdRng::seed_from_u64(0x4D45_4D4F)`），图拓扑由插入顺序决定；`memory_vectors` 每次启动按 `ORDER BY id` 全量重建，只要新增一行，其后所有 id 的第 i 次随机数抽样整体错位，导致每次重启后的图都不同。
+- 新点 p 链到 q 时 `reverse_update_neighborhood_simple` 把 p 追加进 q 的邻居表，超过阈值（第 0 层 2×max_nb_connection=32）即按距离排序 pop 最远的；离群点 p 对邻居都很远，满表时立刻被挤掉 → p 没有入边 → 图搜索永远到不了它。备库 28391 条真实向量按生产参数（M=16、16 层、ef_c=200）实测：k=1、ef=128 时 713 条（2.5%）向量用自身查询找不到自己；同顺序重建结果完全相同（固定种子），只增删表里一行漏点集合就变——所以「重建直到通过」无效。
+- 语义检索通道 `src/search/semantic.rs::search_and_merge` 使用 `search_with_ef(vector, overfetch, overfetch)`，`overfetch = max(limit*20, 2048).min(cap)`，即过取地板 2048、`MEMORIA_EF_SEARCH` 对这条通道无效；因此兜底必须按生产宽度复核。
+- `memory_import` 此前只写 `memory_vectors` 表、不更新运行中的 HNSW，备库靠每 30 分钟定时重启才让同步向量进入语义检索。
+
+### 方案
+- **锁序修复（存量缺陷被 0.5.8 并发放大）**：`HnswIndex` 确立并文档化全局锁序 `inner → id_map → id_to_seq → vectors → fallback → audit_state`（`ef_search` 独立，`audit_guard` 仅串行化全量审计）。此前 `insert_entries` 先拿 `id_map.write` 再等 `inner.write`，而 `search_graph` 先拿 `inner.read` 再等 `id_map.read`，`save` 先拿 `vectors.read` 再等 `id_map.read`——并发搜索/写入/落盘构成环等待死锁；0.5.8 的 1–4 worker 并发审计与 `memory_import` 调 `add()` 使该风险成为真实故障。并发压力用例（4 search + 3 add + 1 save，10s 看门狗）在旧锁序下 0/8 线程汇合触发看门狗，修正后 2.01s 全通过。`insert_entries` 在拿任何写锁前整体校验维度/有限/非零范数，坏条目跳过并计数，Err 只剩锁中毒。
+- `HnswIndex` 新增 `fallback: RwLock<Vec<VectorEntry>>`（按 id 去重）、`audit_state: RwLock<AuditStatus>`（`NotRun | Running | Done(ReachAudit) | Failed(String)`）与 `audit_guard: Mutex<()>`，新增 `fallback_len()` / `audit_status()` / `audit_health()` / `audit_config()` / `audit_reachability_default()` / `audit_reachability(probe_ef, confirm_ef, threads)`。配置在构造期解析一次，运行期与启动入口不再重读 env。
+- 全量审计：对 `vectors` 全量做纯图自检索 `search_graph(v, 1, probe_ef)`，top-1 非自己进入候选，再用 `confirm_ef` 复核；仍非自己的登记进兜底。多次审计由 `audit_guard` 串行，兜底在**单次** `fallback.write()` 内完成「按 snapshot_ids 过滤旧值 + 合并新不可达 + 按 id 去重」的原子替换（重复审计收敛，并发 `add()` 新登记的条目按 id 保留）。`vectors` 按 128 条分片短暂持读锁克隆，审计不阻塞 `add()`；搜索只用读锁，绝不在持写锁时搜索。
+- 失败不假装成功：worker 里 `search_graph` / `vectors.read` 返回 Err 或线程 panic 时中止审计，不动 fallback，`AuditStatus` 置 `Failed(String)`，`/health` 出 `status="failed"` 并带 `error` 字段，打 `[Memoria] WARN: HNSW reachability audit aborted: ...`；`self_check_new_entries` 的搜索 Err 同样跳过并 WARN、不登记。启动线程的 spawn 失败与 panic（catch_unwind）同样置 `Failed`。`n ≥ 1000` 且不可达占比 > 5% 时额外 WARN（不设硬上限，避免把向量挡在精确通道外）。
+- `add()`：对本次新插入条目做 probe → confirm 自检（少于 64 条单线程，否则按 `audit_config.threads` 并行），不可达的追加进兜底；`add_bulk()` 供启动批量重建跳过逐条自检，由紧随其后的全量审计兜底，避免 28k 行同步自检阻塞启动。审计关闭时 `add()` 不做自检。
+- `search()` / `search_with_ef()`：兜底非空时，用与 anndists 0.1.5 `DistCosine` 完全同一公式（f32 乘积转 f64 累加、`1 - dot/(|a|·|b|)` 负数钳 0、零向量记 0）计算兜底条目与 query 的距离；图结果按原顺序在先、兜底按 id 去重后追加，再**只按距离**做稳定排序并截断到 k。图内平局保持 hnsw_rs 原序（`remember.rs` 近重复检测、`semantic_edges.rs` 补边依赖），兜底与图平局时排在图后，撞 id 保留图结果。兜底为空时零改动返回图结果。
+- 启动与 HyPE 刷新：`src/main.rs` 在 AppState 建好后于后台线程对内容索引与非空 HyPE 索引各跑一次 `audit_reachability_default()`，打印 `[Memoria] HNSW reachability audit: ...` / `HYPE ...`；`MemoriaEngine::new` 库入口同步审计，提供 `pub fn audit_reachability(&self)` 供宿主手动重跑。`swap_hype_index` / `refresh_hype_index` / Python 两阶段路径在装上新 HyPE 索引前先跑 `audit_reachability_default()` 并打 `HYPE ...` 日志，避免刷新后 `hype_audit` 退回 `not_run`、不可达问句永久搜不到。
+- `/health`、`/health/full`、`memory_health` 响应新增 `hnsw_audit` 与 `hype_audit`（`status` / `checked` / `probe_misses` / `unreachable` / `elapsed_ms`，`error` 键**仅**在 `Failed` 时出现）；`running` / `not_run` 如实返回且不算健康检查失败，`failed` 如实暴露中止原因。成功路径省略 `error` 键，避免 `mcp_server.rs` dispatch 外层用 `!text.contains("\"error\"")` 判 allowed 时把成功的 `memory_health` 误记为 denied。
+- `memory_import`：`import_ns` 在 `ImportReport.vectors` 带回本次实际插入（未被 `INSERT OR IGNORE` 忽略）的 `memory_vectors` 解码向量，新增 `skipped_vectors` 统计坏向量行；MCP 处理调用 `state.hnsw.add()`，响应增加 `indexed`、`index_error`、`skipped_vectors`、`index_skipped_existing`（无 index_error 时为回传向量数减实际入索引数，暴露 `on_conflict=replace` 命中已有 id 时索引保留旧向量的边界）；`index_error` 非空时打 WARN，`status` 恒为 `"ok"`（工作机 `memoria_sync.py` 把非 ok 当整批失败，不能改成 partial）。
+
+### 环境变量
+- `MEMORIA_HNSW_AUDIT`：严格解析 `0/1/true/false/on/off/yes/no`（不分大小写），默认开；空串或非法值 WARN 并取默认开。关闭时审计与 `add()` 自检均跳过。
+- `MEMORIA_HNSW_AUDIT_PROBE_EF`：probe 宽度，默认 128（clamp 1..=4096）。
+- `MEMORIA_HNSW_AUDIT_CONFIRM_EF`：confirm 宽度，默认 2048（clamp 1..=8192，对齐生产语义通道过取地板）。
+- `MEMORIA_HNSW_AUDIT_THREADS`：审计并行度，默认 `min(4, available_parallelism)`（clamp 1..=16）。四者均在 `src/vector/persist.rs::resolve_reach_audit_config` 一处解析。
+
+### 已知边界
+- 兜底通道不持久化，每次启动由审计重算；`MEMORIA_EF_SEARCH` 对语义通道无效（过取地板 2048 由 `search_and_merge` 决定），审计 `confirm_ef` 按 2048 对齐。
+- 后台审计完成前的短窗口内，不可达点仍搜不到；`/health` 的 `hnsw_audit.status` 会如实显示 `running` / `not_run` / `failed`（中止原因见 `error`）。
+- 兜底为精确全比对，条目数不超过不可达向量规模（生产约数百条）；`add()` 的自检对每条新增向量多两次图搜索（probe + 仅 misses 的 confirm），批量重建走 `add_bulk` 规避。
+- `memory_import` 对 `memory_vectors` 行的变化：缺 id、缺 vector、base64 坏、维度不对、含非有限值或**零范数**的行**跳过并记入 `errors` 与 `skipped_vectors`**（零向量口径与 `insert_entries` 一致，避免落库后被索引跳过却误报成 `index_skipped_existing`；此前坏 base64 会变成 NULL 向量、被 `INSERT OR IGNORE` 静默吞成 ignored）；`on_conflict=replace` 命中已存在 id 时 `add()` 按 id 跳过，索引里保留旧向量（主备同步用的是 INSERT OR IGNORE 且 id 是内容哈希，不受影响）。
+- HyPE 问句索引（`hype_hnsw`）同样审计、同样有兜底通道。
+
 ## 2027-01-01 — v0.5.7：软信号排除拒收行与文档块
 
 ### 问题

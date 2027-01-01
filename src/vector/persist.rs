@@ -391,6 +391,70 @@ pub fn rebuild_hype_hnsw_from_store_detailed(
     rebuild_from_table(pool, hnsw, "memory_hype_vectors")
 }
 
+/// HNSW 可达性自检配置（0.5.8）。
+/// 四个环境变量均由 `resolve_reach_audit_config` 一处解析，避免启动入口与库入口分叉。
+#[derive(Debug, Clone, Copy)]
+pub struct ReachAuditConfig {
+    pub enabled: bool,
+    pub probe_ef: usize,
+    pub confirm_ef: usize,
+    pub threads: usize,
+}
+
+fn env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+    match std::env::var(name) {
+        Ok(v) => match v.trim().parse::<usize>() {
+            Ok(raw) => {
+                let val = raw.clamp(min, max);
+                if val != raw {
+                    eprintln!("[persist] WARN: {name}={raw} clamped to [{min}, {max}] -> {val}");
+                }
+                val
+            }
+            Err(_) => {
+                eprintln!("[persist] WARN: {name}={v:?} not parseable, using default {default}");
+                default
+            }
+        },
+        Err(_) => default,
+    }
+}
+
+/// 解析 `MEMORIA_HNSW_AUDIT*` 的唯一入口（main.rs / lib.rs / HnswIndex 共用）。
+/// `MEMORIA_HNSW_AUDIT` 严格解析 `0/1/true/false/on/off/yes/no`（不分大小写），
+/// 关闭时（0/false/off/no）审计与 add() 自检均跳过；空串或非法值 WARN 并取默认开启。
+pub fn resolve_reach_audit_config() -> ReachAuditConfig {
+    let enabled = match std::env::var("MEMORIA_HNSW_AUDIT") {
+        Err(_) => true,
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" => false,
+            "1" | "true" | "on" | "yes" => true,
+            "" => {
+                eprintln!(
+                    "[persist] WARN: MEMORIA_HNSW_AUDIT empty, using default true (audit enabled)"
+                );
+                true
+            }
+            other => {
+                eprintln!(
+                    "[persist] WARN: MEMORIA_HNSW_AUDIT={other:?} invalid (expected 0/1/true/false/on/off/yes/no), using default true"
+                );
+                true
+            }
+        },
+    };
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(4);
+    ReachAuditConfig {
+        enabled,
+        probe_ef: env_usize("MEMORIA_HNSW_AUDIT_PROBE_EF", 128, 1, 4096),
+        confirm_ef: env_usize("MEMORIA_HNSW_AUDIT_CONFIRM_EF", 2048, 1, 8192),
+        threads: env_usize("MEMORIA_HNSW_AUDIT_THREADS", default_threads.max(1), 1, 16),
+    }
+}
+
 /// V1（2026-08-12）：解析 `MEMORIA_EF_SEARCH` 的**唯一入口**（main.rs 与 lib.rs 共用）。
 /// 此前两入口各自复制「env 读取 + clamp + 默认 128」——若一处改 clamp/默认而另一处漏改，
 /// 内容/HyPE 索引 ef 行为静默分裂。收口后两入口天然同步。
@@ -713,7 +777,9 @@ fn rebuild_from_table(
         return Ok((0, read_errors, skipped));
     }
     let add_start = std::time::Instant::now();
-    let add_result = hnsw.add(&entries);
+    // 批量重建不做逐条 probe→confirm（28k 行同步自检会阻塞启动）；
+    // 由 main.rs 后台 / lib.rs 构造时的全量 audit_reachability 统一兜底。
+    let add_result = hnsw.add_bulk(&entries);
     let hnsw_add_ms = add_start.elapsed().as_millis() as u64;
     let added = match add_result {
         Ok(n) => n,
